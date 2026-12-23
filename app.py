@@ -1607,21 +1607,85 @@ def save_state(state, secrets_map=None):
 # ------------------------------------------------------------------- UI
 CSS = """
 <style>
-.block-container {max-width: 760px; padding-top: 1rem;}
-div.stButton > button {border-radius: 14px; min-height: 48px;
-  font-weight: 600;}
-div.stButton > button[kind="primary"] {background: #0b7a43;
-  border-color: #0b7a43;}
+.block-container {max-width: 820px; padding-top: .6rem;
+  padding-bottom: 150px;}
+div.stButton > button {border-radius: 16px; min-height: 48px;
+  font-weight: 700; border: 1px solid #cfe6d8;
+  box-shadow: 0 2px 8px rgba(11,122,67,.10);
+  transition: transform .08s ease, box-shadow .08s ease;}
+div.stButton > button:active {transform: scale(.97);}
+div.stButton > button[kind="primary"] {
+  background: linear-gradient(135deg,#0b7a43,#12a35c);
+  border-color: #0b7a43; color: #fff;}
+div[data-testid="stTextInput"] input {
+  border-radius: 999px; min-height: 52px; font-size: 1.05rem;
+  border: 2px solid #bfe3cf; box-shadow: 0 4px 14px rgba(11,122,67,.12);
+  padding-left: 18px;}
+div[data-testid="stSelectbox"] > div > div {border-radius: 14px;}
 .card {background: #eef7f1; border: 1px solid #cfe6d8;
-  border-radius: 16px; padding: 14px 16px; margin: 8px 0;}
-.hero {background: linear-gradient(135deg,#0b7a43,#12a35c);
-  color: white; border-radius: 18px; padding: 18px; margin-bottom: 10px;}
-.hero h2 {color: white; margin: 0;}
-.price {color: #0b7a43; font-weight: 800; font-size: 1.05rem;}
-.out {color: #b3261e; font-weight: 700;}
+  border-radius: 18px; padding: 14px 16px; margin: 8px 0;}
+.hero {background: linear-gradient(135deg,#065f36,#0b7a43 45%,#17b978);
+  color: white; border-radius: 26px; padding: 22px 20px 18px;
+  margin-bottom: 12px; box-shadow: 0 12px 28px rgba(6,95,54,.35);}
+.hero h2 {color: white; margin: 0 0 4px; font-size: 1.7rem;}
+.hero .sub {opacity: .92; font-size: .95rem;}
+.hero .pills {margin-top: 12px; display: flex; flex-wrap: wrap; gap: 8px;}
+.hero .pill {background: rgba(255,255,255,.20);
+  border: 1px solid rgba(255,255,255,.35); backdrop-filter: blur(6px);
+  border-radius: 999px; padding: 5px 12px; font-size: .85rem;
+  font-weight: 700;}
+.folder-title {font-size: 1.25rem; font-weight: 800; margin: 14px 2px 8px;}
+[class*="st-key-folder_"] button {
+  height: 118px; border-radius: 24px; white-space: pre-line;
+  line-height: 1.35; font-size: 1rem; color: #073d24;
+  background: linear-gradient(150deg,#ffffff,#e7f6ee 70%,#d3efdf);
+  border: 1px solid #bfe3cf;
+  box-shadow: 0 8px 20px rgba(11,122,67,.16),
+    inset 0 1px 0 #ffffff;}
+[class*="st-key-folder_"] button p {white-space: pre-line;}
+[class*="st-key-folder_"] button:hover {
+  border-color: #12a35c; color: #065f36;}
+div[data-testid="stVerticalBlockBorderWrapper"] {
+  border-radius: 22px !important; border: 1px solid #d8ecdf !important;
+  background: linear-gradient(165deg,#ffffff,#f2faf5);
+  box-shadow: 0 8px 22px rgba(11,122,67,.12); padding: 6px;}
+.prod-emoji {font-size: 3rem; text-align: center; line-height: 1.15;
+  background: radial-gradient(circle at 50% 35%,#eafff3,#d9f2e4);
+  border-radius: 18px; padding: 12px 0 8px; margin-bottom: 8px;}
+.prod-name {font-weight: 800; font-size: 1.02rem; min-height: 2.4em;}
+.price {color: #0b7a43; font-weight: 900; font-size: 1.12rem;}
+.out {color: #b3261e; font-weight: 800;}
+.instock {color: #0b7a43; font-weight: 800;}
 .old {color: #888; text-decoration: line-through;}
-.offer {background:#b3261e; color:white; border-radius:8px;
-  padding:1px 7px; font-weight:700; font-size:.85rem;}
+.offer {background:#b3261e; color:white; border-radius:999px;
+  padding:2px 9px; font-weight:800; font-size:.8rem;}
+.pop {background:#f59e0b; color:white; border-radius:999px;
+  padding:2px 9px; font-weight:800; font-size:.8rem;}
+.qty {text-align:center; font-size:1.25rem; font-weight:900;
+  padding-top: 8px;}
+.st-key-bottom_nav {position: fixed; left: 0; right: 0; bottom: 0;
+  z-index: 1000; background: rgba(255,255,255,.92);
+  backdrop-filter: blur(14px); border-top: 1px solid #d8ecdf;
+  padding: 8px 10px calc(8px + env(safe-area-inset-bottom));
+  box-shadow: 0 -8px 24px rgba(6,95,54,.14);}
+.st-key-bottom_nav button {min-height: 54px; border-radius: 18px;
+  font-size: .92rem;}
+.st-key-cart_bar {position: fixed; left: 10px; right: 10px; bottom: 82px;
+  z-index: 999; background: linear-gradient(135deg,#065f36,#12a35c);
+  border-radius: 22px; padding: 10px 14px; color: #fff;
+  box-shadow: 0 14px 30px rgba(6,95,54,.40);}
+.st-key-cart_bar button {background: #fff !important; color: #065f36;
+  border: none; min-height: 48px;}
+.cartbar-text {color:#fff; font-weight:900; font-size:1.05rem;
+  padding-top: 10px;}
+div[data-testid="stRadio"] label {background:#eef7f1;
+  border:1px solid #cfe6d8; border-radius:999px; padding:6px 12px;
+  margin:2px;}
+@media (max-width: 640px) {
+  .hero h2 {font-size: 1.35rem;}
+  [class*="st-key-folder_"] button {height: 104px; font-size: .88rem;}
+  .prod-emoji {font-size: 2.4rem;}
+}
 </style>
 """
 
@@ -1706,10 +1770,152 @@ def _effective_admin_branch(state, branch_id):
         if branch_id != "All" else default_branch(state)["id"]
 
 
+SPECIAL_FOLDERS = [("All", "🛒", "All items"),
+                   ("Offers", "🏷️", "Offers"),
+                   ("Popular", "⭐", "Popular"),
+                   ("Favourites", "❤️", "Favourites")]
+
+
+def _open_folder(folder):
+    st.session_state.shop_folder = folder
+    st.session_state.shop_category = folder
+
+
+def _back_to_folders():
+    st.session_state.shop_folder = None
+    st.session_state.shop_search = ""
+
+
+def _folder_products(state, folder, wishlist):
+    products = visible_products(state, "All", "", "Featured")
+    if folder == "All":
+        return products
+    if folder == "Offers":
+        return [p for p in products
+                if effective_price(p) < float(p["price"])]
+    if folder == "Popular":
+        return [p for p in products if p.get("featured")]
+    if folder == "Favourites":
+        return [p for p in products if p["id"] in wishlist]
+    return [p for p in products
+            if normalize_category(p.get("category")) == folder]
+
+
+def _product_card(state, p, branch_id, cart, wishlist):
+    in_stock = not is_out_of_stock(p, branch_id)
+    price = effective_price(p)
+    on_offer = price < float(p["price"])
+    with st.container(border=True):
+        if p.get("image_url"):
+            st.image(p["image_url"], use_container_width=True)
+        else:
+            st.markdown('<div class="prod-emoji">%s</div>'
+                        % CATEGORY_ICONS.get(p["category"], "🛒"),
+                        unsafe_allow_html=True)
+        badges = []
+        if p.get("featured"):
+            badges.append('<span class="pop">⭐ Popular</span>')
+        if on_offer:
+            pct = round(100 * (1 - price / float(p["price"])))
+            badges.append('<span class="offer">-%d%% OFF</span>' % pct)
+        if badges:
+            st.markdown(" ".join(badges), unsafe_allow_html=True)
+        cname, cheart = st.columns([4, 1])
+        cname.markdown('<div class="prod-name">%s</div>'
+                       % _html.escape(p["name"]),
+                       unsafe_allow_html=True)
+        heart = "❤️" if p["id"] in wishlist else "🤍"
+        if cheart.button(heart, key="wish_" + p["id"]):
+            if p["id"] in wishlist:
+                wishlist.remove(p["id"])
+            else:
+                wishlist.append(p["id"])
+            st.rerun()
+        offer_html = ""
+        if on_offer:
+            offer_html = (' <span class="old">%s</span>'
+                          % money(state, p["price"]))
+        st.markdown(
+            '<span class="price">%s</span>%s / %s<br>%s' % (
+                money(state, price), offer_html, p["unit"],
+                '<span class="instock">✅ In stock</span>'
+                if in_stock
+                else '<span class="out">❌ Out of stock</span>'),
+            unsafe_allow_html=True)
+        if p.get("expiry_date"):
+            st.caption("Expiry: " + p["expiry_date"])
+        qty = cart.get(p["id"], 0)
+        c1, c2, c3 = st.columns([1, 1, 2])
+        if c1.button("➖", key="minus_" + p["id"],
+                     disabled=qty <= 0, use_container_width=True):
+            cart[p["id"]] = max(0, qty - 1)
+            if cart[p["id"]] == 0:
+                cart.pop(p["id"], None)
+            st.rerun()
+        c2.markdown('<div class="qty">%s</div>' % _qty_text(qty),
+                    unsafe_allow_html=True)
+        if c3.button("➕ Add" if qty == 0 else "➕",
+                     key="plus_" + p["id"],
+                     disabled=not in_stock
+                     or qty >= product_branch_stock(p, branch_id),
+                     use_container_width=True, type="primary"):
+            cart[p["id"]] = qty + 1
+            st.rerun()
+        if not in_stock:
+            with st.expander("🔔 Notify me when back"):
+                with st.form("notify_" + p["id"]):
+                    profile = st.session_state.get("profile", {})
+                    nname = st.text_input(
+                        "Your name", value=profile.get("name", ""))
+                    nphone = st.text_input(
+                        "Phone / WhatsApp",
+                        value=profile.get("phone", ""))
+                    if st.form_submit_button("🔔 Notify me"):
+                        try:
+                            add_notify_request(
+                                state, p["id"], nname, nphone)
+                            _save(state)
+                            st.success(
+                                "Saved. We will contact you "
+                                "when %s is back." % p["name"])
+                        except ValueError as exc:
+                            st.error(str(exc))
+
+
+def _product_grid(state, products, branch_id, cart, wishlist):
+    if not products:
+        st.info("No items here yet. Please check again soon.")
+        return
+    for i in range(0, len(products), 2):
+        cols = st.columns(2)
+        for col, p in zip(cols, products[i:i + 2]):
+            with col:
+                _product_card(state, p, branch_id, cart, wishlist)
+
+
 def shop_page(state):
     s = state["settings"]
     branches = branch_list(state, active_only=True)
     branch_id = _shop_branch_id(state)
+    branch = find_branch(state, branch_id) or {}
+    phone = branch.get("phone") or s.get("shop_phone", "")
+    pills = ["🏪 %s" % _html.escape(branch.get("name", "Main Branch")),
+             "🕗 Open %s-%s" % (
+                 branch_setting(state, branch_id, "open_time")
+                 or "08:00",
+                 branch_setting(state, branch_id, "close_time")
+                 or "22:00"),
+             "🚚 Delivery / Pickup"]
+    if phone:
+        pills.append("📞 " + _html.escape(phone))
+    st.markdown(
+        '<div class="hero"><h2>🛒 %s</h2>'
+        '<div class="sub">Fresh groceries, smart online order</div>'
+        '<div class="pills">%s</div></div>' % (
+            _html.escape(s.get("shop_name") or "Supermarket"),
+            "".join('<span class="pill">%s</span>' % x
+                    for x in pills)),
+        unsafe_allow_html=True)
     if len(branches) > 1:
         labels = {b["id"]: "🏪 %s" % b["name"] for b in branches}
         chosen = st.selectbox(
@@ -1720,21 +1926,9 @@ def shop_page(state):
         if chosen != branch_id:
             st.session_state.branch_id = chosen
             st.session_state.cart = {}
+            st.session_state.shop_folder = None
             st.rerun()
         branch_id = chosen
-    branch = find_branch(state, branch_id) or {}
-    phone = branch.get("phone") or s.get("shop_phone", "")
-    st.markdown(
-        '<div class="hero"><h2>🛒 %s</h2><div>%s · Order online — '
-        'delivery or pickup. Open %s-%s.%s</div></div>' % (
-            s.get("shop_name") or "Supermarket",
-            branch.get("name", "Main Branch"),
-            branch_setting(state, branch_id, "open_time")
-            or "08:00",
-            branch_setting(state, branch_id, "close_time")
-            or "22:00",
-            (" Call/WhatsApp: " + phone) if phone else ""),
-        unsafe_allow_html=True)
     if branch.get("address"):
         st.caption("📍 " + branch["address"])
     if not shop_is_open(state):
@@ -1746,107 +1940,70 @@ def shop_page(state):
                 % money(state, free_above))
     cart = st.session_state.setdefault("cart", {})
     wishlist = st.session_state.setdefault("wishlist", [])
-    search = st.text_input("🔎 Search products", key="shop_search")
-    counts = category_counts(state)
-    category = st.session_state.setdefault("shop_category", "All")
-    labels = ["All"] + CATEGORIES
-    for row_start in range(0, len(labels), 4):
-        cols = st.columns(4)
-        for col, label in zip(cols, labels[row_start:row_start + 4]):
-            n = sum(counts.values()) if label == "All" \
-                else counts.get(label, 0)
-            text = "%s %s (%d)" % (
-                "🛒" if label == "All"
-                else CATEGORY_ICONS.get(label, ""), label, n)
-            if col.button(text, key="cat_" + label,
-                          use_container_width=True,
-                          type="primary" if category == label
-                          else "secondary"):
-                st.session_state.shop_category = label
-                st.rerun()
-    c1, c2 = st.columns(2)
-    sort = c1.selectbox("Sort", SORT_OPTIONS)
-    only_wish = c2.checkbox("❤️ My favourites only (%d)"
-                            % len(wishlist))
-    products = visible_products(state, category, search, sort)
-    if only_wish:
-        products = [p for p in products if p["id"] in wishlist]
-    if not products:
-        st.info("No products here yet. Please check again soon.")
-    for p in products:
-        in_stock = not is_out_of_stock(p, branch_id)
-        price = effective_price(p)
-        on_offer = price < float(p["price"])
-        with st.container(border=True):
-            if p.get("image_url"):
-                st.image(p["image_url"], width=140)
-            st.markdown("**%s %s**%s" % (
-                CATEGORY_ICONS.get(p["category"], ""), p["name"],
-                " ⭐ Popular" if p.get("featured") else ""))
-            offer_html = ""
-            if on_offer:
-                pct = round(100 * (1 - price / float(p["price"])))
-                offer_html = (' <span class="old">%s</span> '
-                              '<span class="offer">-%d%%</span>'
-                              % (money(state, p["price"]), pct))
-            st.markdown(
-                '<span class="price">%s</span>%s / %s &nbsp; %s' % (
-                    money(state, price), offer_html, p["unit"],
-                    "✅ In stock" if in_stock
-                    else '<span class="out">❌ Out of stock</span>'),
-                unsafe_allow_html=True)
-            if p.get("expiry_date"):
-                st.caption("Expiry: " + p["expiry_date"])
-            qty = cart.get(p["id"], 0)
-            c1, c2, c3, c4 = st.columns([1, 1, 2, 1])
-            if c1.button("➖", key="minus_" + p["id"],
-                         disabled=qty <= 0):
-                cart[p["id"]] = max(0, qty - 1)
-                if cart[p["id"]] == 0:
-                    cart.pop(p["id"], None)
-                st.rerun()
-            c2.markdown("### %s" % _qty_text(qty))
-            if c3.button("➕ Add", key="plus_" + p["id"],
-                         disabled=not in_stock
-                         or qty >= product_branch_stock(p, branch_id)):
-                cart[p["id"]] = qty + 1
-                st.rerun()
-            heart = "❤️" if p["id"] in wishlist else "🤍"
-            if c4.button(heart, key="wish_" + p["id"]):
-                if p["id"] in wishlist:
-                    wishlist.remove(p["id"])
-                else:
-                    wishlist.append(p["id"])
-                st.rerun()
-            if not in_stock:
-                with st.expander("🔔 Notify me when back"):
-                    with st.form("notify_" + p["id"]):
-                        profile = st.session_state.get("profile", {})
-                        nname = st.text_input(
-                            "Your name",
-                            value=profile.get("name", ""))
-                        nphone = st.text_input(
-                            "Phone / WhatsApp",
-                            value=profile.get("phone", ""))
-                        if st.form_submit_button("🔔 Notify me"):
-                            try:
-                                add_notify_request(
-                                    state, p["id"], nname, nphone)
-                                _save(state)
-                                st.success(
-                                    "Saved. We will contact you "
-                                    "when %s is back." % p["name"])
-                            except ValueError as exc:
-                                st.error(str(exc))
+    search = st.text_input(
+        "🔎 Search products", key="shop_search",
+        placeholder="Search rice, milk, tomato…")
+    folder = st.session_state.get("shop_folder")
+    if search and search.strip():
+        st.markdown('<div class="folder-title">🔎 Results for '
+                    '“%s”</div>' % _html.escape(search.strip()),
+                    unsafe_allow_html=True)
+        st.button("⬅ Back to folders", key="back_search",
+                  on_click=_back_to_folders)
+        sort = st.selectbox("Sort", SORT_OPTIONS, key="search_sort")
+        _product_grid(state,
+                      visible_products(state, "All", search, sort),
+                      branch_id, cart, wishlist)
+    elif folder:
+        icon = dict((k, i) for k, i, _ in SPECIAL_FOLDERS).get(
+            folder, CATEGORY_ICONS.get(folder, "📁"))
+        st.button("⬅ Back to folders", key="back_folder",
+                  on_click=_back_to_folders)
+        st.markdown('<div class="folder-title">📁 %s %s</div>'
+                    % (icon, _html.escape(folder)),
+                    unsafe_allow_html=True)
+        sort = st.selectbox("Sort", SORT_OPTIONS, key="folder_sort")
+        products = _folder_products(state, folder, wishlist)
+        if sort != "Featured":
+            order = {p["id"]: i for i, p in enumerate(
+                visible_products(state, "All", "", sort))}
+            products = sorted(products,
+                              key=lambda p: order.get(p["id"], 9999))
+        _product_grid(state, products, branch_id, cart, wishlist)
+    else:
+        st.markdown('<div class="folder-title">📁 Shop by folder'
+                    '</div>', unsafe_allow_html=True)
+        folders = [(key, icon, label,
+                    _folder_products(state, key, wishlist))
+                   for key, icon, label in SPECIAL_FOLDERS]
+        folders += [(c, CATEGORY_ICONS.get(c, "📁"), c,
+                     _folder_products(state, c, wishlist))
+                    for c in CATEGORIES]
+        for i in range(0, len(folders), 3):
+            cols = st.columns(3)
+            for col, (key, icon, label, items) in zip(
+                    cols, folders[i:i + 3]):
+                in_stock = sum(
+                    1 for p in items
+                    if not is_out_of_stock(p, branch_id))
+                col.button(
+                    "%s\n%s\n%d items · %d in stock"
+                    % (icon, label, len(items), in_stock),
+                    key="folder_" + key, use_container_width=True,
+                    on_click=_open_folder, args=(key,))
     calc = cart_total(state, cart, branch_id=branch_id)
     if calc["lines"]:
-        st.success("🛒 Cart: %d item(s) · Subtotal %s"
-                   % (len(calc["lines"]),
-                      money(state, calc["subtotal"])))
-        if st.button("Go to cart & checkout ➜", type="primary",
-                     use_container_width=True):
-            st.session_state.page = "cart"
-            st.rerun()
+        with st.container(key="cart_bar"):
+            c1, c2 = st.columns([3, 2])
+            c1.markdown(
+                '<div class="cartbar-text">🧺 %d item(s) · %s</div>'
+                % (sum(cart.values()), money(state, calc["subtotal"])),
+                unsafe_allow_html=True)
+            if c2.button("Checkout ➜", key="cartbar_checkout",
+                         use_container_width=True):
+                st.session_state.page = "cart"
+                st.rerun()
+
 
 def cart_page(state):
     branch_id = _shop_branch_id(state)
@@ -3093,15 +3250,27 @@ def main():
         if st.session_state.get("branch_id") != bid:
             st.session_state.branch_id = bid
             st.session_state.cart = {}
-    nav = st.columns(4)
-    for col, label, target in (
-            (nav[0], "🛒 Shop", "shop"), (nav[1], "🧺 Cart", "cart"),
-            (nav[2], "🔎 My order", "myorder"),
-            (nav[3], "🔐 Admin", "admin")):
-        if col.button(label, use_container_width=True,
-                      type="primary" if page == target else "secondary"):
-            st.session_state.page = target
-            st.rerun()
+    cart_count = sum(
+        (st.session_state.get("cart") or {}).values())
+    with st.container(key="bottom_nav"):
+        nav = st.columns(4)
+        for col, label, target in (
+                (nav[0], "📁 Folders", "shop"),
+                (nav[1], "🧺 Cart (%d)" % cart_count
+                 if cart_count else "🧺 Cart", "cart"),
+                (nav[2], "🔎 My order", "myorder"),
+                (nav[3], "🔐 Admin", "admin")):
+            if col.button(
+                    label, use_container_width=True,
+                    key="nav_" + target,
+                    type="primary" if page == target
+                    or (target == "shop" and page == "done")
+                    else "secondary"):
+                st.session_state.page = target
+                if target == "shop":
+                    st.session_state.shop_folder = None
+                    st.session_state.shop_search = ""
+                st.rerun()
     if page == "cart":
         cart_page(state)
     elif page == "done":
