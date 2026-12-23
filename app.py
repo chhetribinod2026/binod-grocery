@@ -47,6 +47,82 @@ CATEGORY_ICONS = {"Vegetables": "🥦", "Fruits": "🍎",
                   "Cleaning": "🧹", "Household": "🧼", "Other": "🛒"}
 CATEGORY_ALIASES = {"Dairy": "Dairy & Eggs", "Meat": "Meat & Fish",
                     "Grocery": "Rice & Grains"}
+
+# Real photos (Unsplash). Saved products with no image_url fall back
+# to a photo by product name, then by category, then emoji (onerror).
+_U = "https://images.unsplash.com/photo-%s?auto=format&fit=crop&w=600&q=70"
+PRODUCT_PHOTOS = {
+    "Tomato": _U % "1546094096-0df4bcaaa337",
+    "Onion": _U % "1518977956812-cd3dbadaaf31",
+    "Potato": _U % "1518977676601-b53f82aba655",
+    "Banana": _U % "1571771894821-ce9b6c11b08e",
+    "Apple": _U % "1568702846914-96b305d2aaeb",
+    "Milk 1L": _U % "1550583724-b2692b85b150",
+    "Eggs (12 pcs)": _U % "1582722872445-44dc5f8e3c8f",
+    "Chicken": _U % "1587593810167-a84920ea0781",
+    "Rice 5kg": _U % "1586201375761-83865001e31c",
+    "Cooking Oil 1.5L": _U % "1474979266404-7eaacbcd87c5",
+    "Sugar 1kg": _U % "1581441363689-1790c9a58d0d",
+    "Tea 250g": _U % "1544787219-7f47ccb76574",
+    "Coca-Cola 1L": _U % "1554866585-cd94860890b7",
+    "Biscuits": _U % "1499636136210-6f4ee915583e",
+    "Instant Noodles": _U % "1585032226651-759b368d7246",
+    "Soap": _U % "1600857544200-b2f666a9a2ec",
+    "Washing Powder 1kg": _U % "1610557892470-55d9e80c0bce",
+}
+CATEGORY_PHOTOS = {
+    "Vegetables": _U % "1540420773420-3366772f4999",
+    "Fruits": _U % "1490474418585-ba9bad8fd0ea",
+    "Dairy & Eggs": _U % "1550583724-b2692b85b150",
+    "Meat & Fish": _U % "1607623814075-e51df1bdc82f",
+    "Bakery": _U % "1509440159596-0249088772ff",
+    "Rice & Grains": _U % "1586201375761-83865001e31c",
+    "Spices": _U % "1596040033229-a9821ebd058d",
+    "Frozen": _U % "1563805042-7684c019e1cb",
+    "Drinks": _U % "1600271886742-f049cd451bba",
+    "Snacks": _U % "1566478989037-eec170784d0b",
+    "Personal Care": _U % "1556228720-195a672e8a03",
+    "Baby": _U % "1519689680058-324335c77eba",
+    "Cleaning": _U % "1584820927498-cfe5211fd8bf",
+    "Household": _U % "1584589167171-541ce45f1eea",
+    "Other": _U % "1542838132-92c53300491e",
+    "All": _U % "1542838132-92c53300491e",
+    "Offers": _U % "1607083206869-4c7672e72a8a",
+    "Popular": _U % "1488459716781-31db52582fe9",
+    "Favourites": _U % "1490474418585-ba9bad8fd0ea",
+}
+# Vibrant soft gradient per folder (deep teal + warm orange family).
+CATEGORY_GRADIENTS = {
+    "All": ("#0f766e", "#14b8a6"), "Offers": ("#ea580c", "#f59e0b"),
+    "Popular": ("#d97706", "#facc15"),
+    "Favourites": ("#db2777", "#fb7185"),
+    "Vegetables": ("#15803d", "#4ade80"),
+    "Fruits": ("#ea580c", "#fb923c"),
+    "Dairy & Eggs": ("#0284c7", "#38bdf8"),
+    "Meat & Fish": ("#b91c1c", "#f87171"),
+    "Bakery": ("#b45309", "#fbbf24"),
+    "Rice & Grains": ("#a16207", "#eab308"),
+    "Spices": ("#c2410c", "#ef4444"),
+    "Frozen": ("#0369a1", "#67e8f9"),
+    "Drinks": ("#7c3aed", "#c084fc"),
+    "Snacks": ("#db2777", "#f472b6"),
+    "Personal Care": ("#0d9488", "#5eead4"),
+    "Baby": ("#2563eb", "#93c5fd"),
+    "Cleaning": ("#0891b2", "#22d3ee"),
+    "Household": ("#475569", "#94a3b8"),
+    "Other": ("#0f766e", "#2dd4bf"),
+}
+
+
+def product_photo(product):
+    """Admin image first, then starter-name photo, then category."""
+    url = (product.get("image_url") or "").strip()
+    if url:
+        return url
+    if product.get("name") in PRODUCT_PHOTOS:
+        return PRODUCT_PHOTOS[product["name"]]
+    return CATEGORY_PHOTOS.get(
+        normalize_category(product.get("category")), "")
 DEFAULT_TIME_SLOTS = ["9-11 AM", "11 AM-1 PM", "1-3 PM", "3-5 PM",
                       "5-7 PM", "7-9 PM"]
 SORT_OPTIONS = ["Featured", "Name A-Z", "Price: low to high",
@@ -1607,83 +1683,110 @@ def save_state(state, secrets_map=None):
 # ------------------------------------------------------------------- UI
 CSS = """
 <style>
+:root {--teal:#07332f; --teal2:#0f766e; --orange:#ff7a1a;
+  --orange2:#ffb020; --ink:#12312d;}
 .block-container {max-width: 820px; padding-top: .6rem;
   padding-bottom: 150px;}
-div.stButton > button {border-radius: 16px; min-height: 48px;
-  font-weight: 700; border: 1px solid #cfe6d8;
-  box-shadow: 0 2px 8px rgba(11,122,67,.10);
-  transition: transform .08s ease, box-shadow .08s ease;}
-div.stButton > button:active {transform: scale(.97);}
+.stApp {background: linear-gradient(180deg,#fff7ed 0,#f0fdfa 260px,#ffffff 70%);}
+div.stButton > button {border-radius: 999px; min-height: 48px;
+  font-weight: 800; border: 1px solid #99f6e4; color: var(--ink);
+  background: #fff; box-shadow: 0 3px 10px rgba(7,51,47,.10);
+  transition: transform .12s ease, box-shadow .12s ease;}
+div.stButton > button:hover {transform: translateY(-2px);
+  box-shadow: 0 8px 18px rgba(7,51,47,.18); color: var(--teal2);
+  border-color: var(--orange);}
+div.stButton > button:active {transform: scale(.96);}
 div.stButton > button[kind="primary"] {
-  background: linear-gradient(135deg,#0b7a43,#12a35c);
-  border-color: #0b7a43; color: #fff;}
+  background: linear-gradient(135deg,var(--orange),var(--orange2));
+  border-color: transparent; color: #fff;
+  box-shadow: 0 8px 20px rgba(255,122,26,.38);}
+div.stButton > button[kind="primary"]:hover {color:#fff;}
 div[data-testid="stTextInput"] input {
-  border-radius: 999px; min-height: 52px; font-size: 1.05rem;
-  border: 2px solid #bfe3cf; box-shadow: 0 4px 14px rgba(11,122,67,.12);
-  padding-left: 18px;}
+  border-radius: 999px; min-height: 54px; font-size: 1.05rem;
+  border: 2px solid #5eead4; background:#fff;
+  box-shadow: 0 6px 18px rgba(15,118,110,.16); padding-left: 18px;}
 div[data-testid="stSelectbox"] > div > div {border-radius: 14px;}
-.card {background: #eef7f1; border: 1px solid #cfe6d8;
-  border-radius: 18px; padding: 14px 16px; margin: 8px 0;}
-.hero {background: linear-gradient(135deg,#065f36,#0b7a43 45%,#17b978);
-  color: white; border-radius: 26px; padding: 22px 20px 18px;
-  margin-bottom: 12px; box-shadow: 0 12px 28px rgba(6,95,54,.35);}
+.card {background: #fff; border: 1px solid #ccfbf1;
+  border-radius: 20px; padding: 14px 16px; margin: 8px 0;
+  box-shadow: 0 6px 18px rgba(7,51,47,.08);}
+.hero {background:
+  radial-gradient(circle at 88% 8%,rgba(255,176,32,.85),transparent 42%),
+  linear-gradient(130deg,#04211d,#0f766e 55%,#14b8a6);
+  color: white; border-radius: 28px; padding: 24px 20px 18px;
+  margin-bottom: 12px; box-shadow: 0 16px 34px rgba(4,33,29,.38);}
 .hero h2 {color: white; margin: 0 0 4px; font-size: 1.7rem;}
-.hero .sub {opacity: .92; font-size: .95rem;}
+.hero .sub {opacity: .94; font-size: .95rem;}
 .hero .pills {margin-top: 12px; display: flex; flex-wrap: wrap; gap: 8px;}
-.hero .pill {background: rgba(255,255,255,.20);
-  border: 1px solid rgba(255,255,255,.35); backdrop-filter: blur(6px);
+.hero .pill {background: rgba(255,255,255,.18);
+  border: 1px solid rgba(255,255,255,.4); backdrop-filter: blur(6px);
   border-radius: 999px; padding: 5px 12px; font-size: .85rem;
-  font-weight: 700;}
-.folder-title {font-size: 1.25rem; font-weight: 800; margin: 14px 2px 8px;}
+  font-weight: 800;}
+.folder-title {font-size: 1.3rem; font-weight: 900; margin: 14px 2px 8px;
+  color: var(--teal);}
 [class*="st-key-folder_"] button {
   height: 118px; border-radius: 24px; white-space: pre-line;
-  line-height: 1.35; font-size: 1rem; color: #073d24;
-  background: linear-gradient(150deg,#ffffff,#e7f6ee 70%,#d3efdf);
-  border: 1px solid #bfe3cf;
-  box-shadow: 0 8px 20px rgba(11,122,67,.16),
-    inset 0 1px 0 #ffffff;}
-[class*="st-key-folder_"] button p {white-space: pre-line;}
-[class*="st-key-folder_"] button:hover {
-  border-color: #12a35c; color: #065f36;}
+  line-height: 1.35; font-size: 1rem; color: #fff; border: none;
+  text-shadow: 0 2px 8px rgba(0,0,0,.55);
+  box-shadow: 0 10px 24px rgba(7,51,47,.28),
+    inset 0 1px 0 rgba(255,255,255,.45);}
+[class*="st-key-folder_"] button p {white-space: pre-line;
+  font-weight: 900;}
+[class*="st-key-folder_"] button:hover {color:#fff;
+  transform: translateY(-3px) scale(1.015);}
 div[data-testid="stVerticalBlockBorderWrapper"] {
-  border-radius: 22px !important; border: 1px solid #d8ecdf !important;
-  background: linear-gradient(165deg,#ffffff,#f2faf5);
-  box-shadow: 0 8px 22px rgba(11,122,67,.12); padding: 6px;}
+  border-radius: 24px !important; border: 1px solid #ccfbf1 !important;
+  background: #ffffff; overflow: hidden;
+  box-shadow: 0 10px 26px rgba(7,51,47,.13); padding: 6px;
+  transition: transform .12s ease, box-shadow .12s ease;}
+div[data-testid="stVerticalBlockBorderWrapper"]:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 16px 32px rgba(7,51,47,.18);}
+.prod-photo {width:100%; height:138px; object-fit:cover;
+  border-radius:18px; display:block; margin-bottom:8px;
+  background: linear-gradient(135deg,#ccfbf1,#ffedd5);}
 .prod-emoji {font-size: 3rem; text-align: center; line-height: 1.15;
-  background: radial-gradient(circle at 50% 35%,#eafff3,#d9f2e4);
-  border-radius: 18px; padding: 12px 0 8px; margin-bottom: 8px;}
-.prod-name {font-weight: 800; font-size: 1.02rem; min-height: 2.4em;}
-.price {color: #0b7a43; font-weight: 900; font-size: 1.12rem;}
+  height:138px; display:flex; align-items:center; justify-content:center;
+  background: radial-gradient(circle at 50% 35%,#ffedd5,#ccfbf1);
+  border-radius: 18px; margin-bottom: 8px;}
+.prod-name {font-weight: 900; font-size: 1.02rem; min-height: 2.4em;
+  color: var(--ink);}
+.price-pill {display:inline-block; background:#fff7ed;
+  border:1px solid #fed7aa; border-radius:999px; padding:3px 11px;}
+.price {color: #ea580c; font-weight: 900; font-size: 1.12rem;}
 .out {color: #b3261e; font-weight: 800;}
-.instock {color: #0b7a43; font-weight: 800;}
+.instock {color: #0f766e; font-weight: 800;}
 .old {color: #888; text-decoration: line-through;}
-.offer {background:#b3261e; color:white; border-radius:999px;
-  padding:2px 9px; font-weight:800; font-size:.8rem;}
-.pop {background:#f59e0b; color:white; border-radius:999px;
-  padding:2px 9px; font-weight:800; font-size:.8rem;}
+.offer {background:linear-gradient(135deg,#dc2626,#f97316); color:white;
+  border-radius:999px; padding:2px 9px; font-weight:900; font-size:.8rem;}
+.pop {background:linear-gradient(135deg,#f59e0b,#facc15); color:#713f12;
+  border-radius:999px; padding:2px 9px; font-weight:900; font-size:.8rem;}
 .qty {text-align:center; font-size:1.25rem; font-weight:900;
   padding-top: 8px;}
 .st-key-bottom_nav {position: fixed; left: 0; right: 0; bottom: 0;
-  z-index: 1000; background: rgba(255,255,255,.92);
-  backdrop-filter: blur(14px); border-top: 1px solid #d8ecdf;
+  z-index: 1000; background: rgba(255,255,255,.94);
+  backdrop-filter: blur(16px); border-top: 1px solid #ccfbf1;
   padding: 8px 10px calc(8px + env(safe-area-inset-bottom));
-  box-shadow: 0 -8px 24px rgba(6,95,54,.14);}
+  box-shadow: 0 -10px 28px rgba(7,51,47,.16);}
 .st-key-bottom_nav button {min-height: 54px; border-radius: 18px;
-  font-size: .92rem;}
+  font-size: .92rem; border:none; box-shadow:none; background:transparent;}
+.st-key-bottom_nav button[kind="primary"] {
+  background: linear-gradient(135deg,var(--orange),var(--orange2));
+  color:#fff; box-shadow: 0 8px 20px rgba(255,122,26,.4);}
 .st-key-cart_bar {position: fixed; left: 10px; right: 10px; bottom: 82px;
-  z-index: 999; background: linear-gradient(135deg,#065f36,#12a35c);
+  z-index: 999; background: linear-gradient(130deg,#04211d,#0f766e);
   border-radius: 22px; padding: 10px 14px; color: #fff;
-  box-shadow: 0 14px 30px rgba(6,95,54,.40);}
-.st-key-cart_bar button {background: #fff !important; color: #065f36;
-  border: none; min-height: 48px;}
+  box-shadow: 0 16px 34px rgba(4,33,29,.45);}
+.st-key-cart_bar button {background: linear-gradient(135deg,var(--orange),var(--orange2)) !important;
+  color: #fff; border: none; min-height: 48px;}
 .cartbar-text {color:#fff; font-weight:900; font-size:1.05rem;
   padding-top: 10px;}
-div[data-testid="stRadio"] label {background:#eef7f1;
-  border:1px solid #cfe6d8; border-radius:999px; padding:6px 12px;
+div[data-testid="stRadio"] label {background:#f0fdfa;
+  border:1px solid #99f6e4; border-radius:999px; padding:6px 12px;
   margin:2px;}
 @media (max-width: 640px) {
   .hero h2 {font-size: 1.35rem;}
   [class*="st-key-folder_"] button {height: 104px; font-size: .88rem;}
+  .prod-photo, .prod-emoji {height: 108px;}
   .prod-emoji {font-size: 2.4rem;}
 }
 </style>
@@ -1806,11 +1909,19 @@ def _product_card(state, p, branch_id, cart, wishlist):
     price = effective_price(p)
     on_offer = price < float(p["price"])
     with st.container(border=True):
-        if p.get("image_url"):
-            st.image(p["image_url"], use_container_width=True)
+        photo = product_photo(p)
+        emoji = CATEGORY_ICONS.get(
+            normalize_category(p.get("category")), "🛒")
+        if photo:
+            st.markdown(
+                '<img class="prod-photo" src="%s" alt="%s" '
+                'loading="lazy" onerror="this.outerHTML='
+                '\'<div class=&quot;prod-emoji&quot;>%s</div>\'">'
+                % (_html.escape(photo, quote=True),
+                   _html.escape(p["name"], quote=True), emoji),
+                unsafe_allow_html=True)
         else:
-            st.markdown('<div class="prod-emoji">%s</div>'
-                        % CATEGORY_ICONS.get(p["category"], "🛒"),
+            st.markdown('<div class="prod-emoji">%s</div>' % emoji,
                         unsafe_allow_html=True)
         badges = []
         if p.get("featured"):
@@ -1836,7 +1947,8 @@ def _product_card(state, p, branch_id, cart, wishlist):
             offer_html = (' <span class="old">%s</span>'
                           % money(state, p["price"]))
         st.markdown(
-            '<span class="price">%s</span>%s / %s<br>%s' % (
+            '<span class="price-pill"><span class="price">%s</span>'
+            '%s / %s</span><br>%s' % (
                 money(state, price), offer_html, p["unit"],
                 '<span class="instock">✅ In stock</span>'
                 if in_stock
@@ -1979,17 +2091,32 @@ def shop_page(state):
         folders += [(c, CATEGORY_ICONS.get(c, "📁"), c,
                      _folder_products(state, c, wishlist))
                     for c in CATEGORIES]
+        # Colourful photo folder cards (same size as before).
+        folder_css = []
+        for idx, (key, icon, label, items) in enumerate(folders):
+            c1, c2 = CATEGORY_GRADIENTS.get(key, ("#0f766e", "#14b8a6"))
+            photo = CATEGORY_PHOTOS.get(key, "")
+            bg = ("linear-gradient(160deg,%scc,%s99),url('%s')"
+                  % (c1, c2, photo)) if photo else \
+                "linear-gradient(160deg,%s,%s)" % (c1, c2)
+            folder_css.append(
+                ".st-key-folder_%d button {background:%s;"
+                "background-size:cover;background-position:center;}"
+                % (idx, bg))
+        st.markdown("<style>%s</style>" % "".join(folder_css),
+                    unsafe_allow_html=True)
         for i in range(0, len(folders), 3):
             cols = st.columns(3)
-            for col, (key, icon, label, items) in zip(
-                    cols, folders[i:i + 3]):
+            for j, (col, (key, icon, label, items)) in enumerate(
+                    zip(cols, folders[i:i + 3])):
                 in_stock = sum(
                     1 for p in items
                     if not is_out_of_stock(p, branch_id))
                 col.button(
                     "%s\n%s\n%d items · %d in stock"
                     % (icon, label, len(items), in_stock),
-                    key="folder_" + key, use_container_width=True,
+                    key="folder_%d" % (i + j),
+                    use_container_width=True,
                     on_click=_open_folder, args=(key,))
     calc = cart_total(state, cart, branch_id=branch_id)
     if calc["lines"]:
