@@ -60,6 +60,9 @@ def normalize_category(category):
 UNITS = ["kg", "piece", "litre", "pack", "dozen", "box"]
 ORDER_STATUSES = ["Pending", "Confirmed", "Packed",
                   "Out for delivery", "Delivered", "Cancelled"]
+DEFAULT_BRANCH_ID = "BR-001"
+ADMIN_PERMISSIONS = ["Billing", "Orders", "Products", "Stock",
+                     "Inventory", "Reports", "Settings"]
 
 
 # ---------------------------------------------------------------- state
@@ -91,7 +94,8 @@ def starter_products():
              "offer_price": 0.0, "featured": n in (
                  "Tomato", "Banana", "Milk 1L", "Eggs (12 pcs)",
                  "Chicken"), "expiry_date": "", "supplier": "",
-             "manual_out": False, "cost_price": 0.0}
+             "manual_out": False, "cost_price": 0.0,
+             "branch_stock": {DEFAULT_BRANCH_ID: float(s)}}
             for i, (n, c, p, u, s) in enumerate(rows)]
 
 
@@ -111,8 +115,18 @@ def empty_state():
             "close_time": "22:00",
             "low_stock_threshold": 5.0,
             "free_delivery_above": 0.0,
+            "bank_name": "",
+            "bank_account": "",
+            "bank_iban": "",
         },
-        "counters": {"order": 1001, "product": 100, "bill": 1001},
+        "counters": {"order": 1001, "product": 100, "bill": 1001,
+                     "branch": 2, "sub_admin": 1},
+        "branches": [{"id": DEFAULT_BRANCH_ID, "name": "Main Branch",
+                      "address": "", "phone": "", "open_time": "",
+                      "close_time": "", "delivery_charge": None,
+                      "min_order": None, "active": True}],
+        "sub_admins": [],
+        "login_log": [],
         "products": starter_products(),
         "orders": [],
         "bills": [],
@@ -157,6 +171,133 @@ def shop_is_open(state, now=None):
     return t >= open_t or t < close_t  # overnight shop
 
 
+# ------------------------------------------------------------ branches
+def branch_list(state, active_only=False):
+    rows = state.get("branches") or []
+    if active_only:
+        rows = [b for b in rows if b.get("active", True)]
+    return rows
+
+
+def find_branch(state, branch_id):
+    for b in branch_list(state):
+        if b["id"] == branch_id:
+            return b
+    return None
+
+
+def default_branch(state):
+    rows = branch_list(state, active_only=True) or branch_list(state)
+    return rows[0] if rows else {"id": DEFAULT_BRANCH_ID,
+                                 "name": "Main Branch"}
+
+
+def resolve_branch_id(state, branch_id=""):
+    if branch_id and find_branch(state, branch_id):
+        return branch_id
+    return default_branch(state)["id"]
+
+
+def branch_name(state, branch_id):
+    b = find_branch(state, branch_id or "")
+    return b["name"] if b else "Main Branch"
+
+
+def create_branch(state, name, address="", phone="", open_time="",
+                  close_time="", delivery_charge=None, min_order=None):
+    name = (name or "").strip()
+    if not name:
+        raise ValueError("Branch name is needed.")
+    if any(b["name"].lower() == name.lower()
+           for b in branch_list(state)):
+        raise ValueError("Branch already exists.")
+    n = state["counters"].get("branch", 2)
+    state["counters"]["branch"] = n + 1
+    branch = {"id": "BR-%03d" % n, "name": name,
+              "address": (address or "").strip(),
+              "phone": (phone or "").strip(),
+              "open_time": open_time or "", "close_time": close_time or "",
+              "delivery_charge": delivery_charge,
+              "min_order": min_order, "active": True}
+    state.setdefault("branches", []).append(branch)
+    for prod in state["products"]:
+        prod.setdefault("branch_stock", {}).setdefault(branch["id"], 0.0)
+    return branch
+
+
+def update_branch(state, branch_id, **fields):
+    b = find_branch(state, branch_id)
+    if not b:
+        raise ValueError("Branch not found.")
+    for k in ("name", "address", "phone", "open_time", "close_time",
+              "delivery_charge", "min_order", "active"):
+        if k in fields:
+            b[k] = fields[k]
+    return b
+
+
+def branch_setting(state, branch_id, key):
+    """Branch value if set, else global setting."""
+    b = find_branch(state, branch_id or "")
+    if b and b.get(key) not in (None, ""):
+        return b[key]
+    return state["settings"].get(key)
+
+
+def product_branch_stock(product, branch_id=None):
+    if not branch_id or branch_id == "All":
+        return float(product.get("stock") or 0)
+    stock_map = product.get("branch_stock") or {}
+    if branch_id in stock_map:
+        return float(stock_map.get(branch_id) or 0)
+    return float(product.get("stock") or 0) \
+        if branch_id == DEFAULT_BRANCH_ID else 0.0
+
+
+def _sync_product_stock(product):
+    stock_map = product.get("branch_stock") or {}
+    if stock_map:
+        product["stock"] = round(
+            sum(float(v or 0) for v in stock_map.values()), 2)
+    return product
+
+
+def set_branch_stock(state, product, branch_id, qty):
+    branch_id = resolve_branch_id(state, branch_id)
+    product.setdefault("branch_stock", {})[branch_id] = max(
+        0.0, float(qty))
+    return _sync_product_stock(product)
+
+
+def add_branch_stock(state, product, branch_id, delta):
+    branch_id = resolve_branch_id(state, branch_id)
+    current = product_branch_stock(product, branch_id)
+    return set_branch_stock(state, product, branch_id,
+                            current + float(delta))
+
+
+def branch_summary(state):
+    out = []
+    for b in branch_list(state):
+        orders = [o for o in state["orders"]
+                  if o.get("branch_id", DEFAULT_BRANCH_ID) == b["id"]]
+        bills = [x for x in state.get("bills", [])
+                 if x.get("branch_id", DEFAULT_BRANCH_ID) == b["id"]
+                 and x["status"] != "Void"]
+        out.append({"id": b["id"], "name": b["name"],
+                    "orders": len(orders),
+                    "pending": sum(1 for o in orders
+                                   if o["status"] == "Pending"),
+                    "sales": round(sum(o["total"] for o in orders
+                                       if o["status"] != "Cancelled")
+                                   + sum(x["total"] for x in bills), 2),
+                    "stock_units": round(sum(
+                        product_branch_stock(p, b["id"])
+                        for p in state["products"]
+                        if not p.get("hidden")), 2)})
+    return out
+
+
 def effective_price(product):
     price = float(product.get("price") or 0)
     offer = float(product.get("offer_price") or 0)
@@ -171,34 +312,38 @@ def category_counts(state):
     return counts
 
 
-def low_stock_products(state, threshold=None):
+def low_stock_products(state, threshold=None, branch_id=None):
     if threshold is None:
         threshold = float(state["settings"].get(
             "low_stock_threshold") or 5)
     return [p for p in state["products"]
-            if not p.get("hidden") and float(p.get("stock") or 0)
+            if not p.get("hidden")
+            and product_branch_stock(p, branch_id)
             <= float(threshold)]
 
 
-def is_out_of_stock(product):
+def is_out_of_stock(product, branch_id=None):
     return bool(product.get("manual_out")) or \
-        float(product.get("stock") or 0) <= 0
+        product_branch_stock(product, branch_id) <= 0
 
 
-def out_of_stock_products(state):
+def out_of_stock_products(state, branch_id=None):
     return [p for p in state["products"]
-            if not p.get("hidden") and is_out_of_stock(p)]
+            if not p.get("hidden") and is_out_of_stock(p, branch_id)]
 
 
 def _ledger_entry(state, product, kind, qty_change, supplier="",
-                  cost=0.0, reason="", ref="", when=""):
+                  cost=0.0, reason="", ref="", when="",
+                  branch_id=""):
     entry = {"id": "STK-%d" % (len(state.setdefault(
                  "stock_ledger", [])) + 1),
              "created_at": when or _now(),
              "product_id": product["id"],
              "product_name": product["name"], "kind": kind,
              "qty_change": float(qty_change),
-             "stock_after": float(product.get("stock") or 0),
+             "branch_id": branch_id or DEFAULT_BRANCH_ID,
+             "stock_after": product_branch_stock(
+                 product, branch_id or None),
              "supplier": (supplier or "").strip(),
              "cost": float(cost or 0),
              "reason": (reason or "").strip(), "ref": ref}
@@ -207,7 +352,7 @@ def _ledger_entry(state, product, kind, qty_change, supplier="",
 
 
 def add_stock_purchase(state, product_id, qty, supplier="",
-                       cost=0.0, when=""):
+                       cost=0.0, when="", branch_id=""):
     """Stock in: purchase from supplier (qty added, cost recorded)."""
     p = find_product(state, product_id)
     if not p:
@@ -215,18 +360,21 @@ def add_stock_purchase(state, product_id, qty, supplier="",
     qty = float(qty)
     if qty <= 0:
         raise ValueError("Quantity must be more than 0.")
-    p["stock"] = float(p.get("stock") or 0) + qty
+    branch_id = resolve_branch_id(state, branch_id)
+    add_branch_stock(state, p, branch_id, qty)
     if float(cost or 0) > 0:
         p["cost_price"] = float(cost)
     if supplier:
         p["supplier"] = supplier.strip()
-    if p["stock"] > 0:
+    if product_branch_stock(p, branch_id) > 0:
         p["manual_out"] = False
     return _ledger_entry(state, p, "Purchase", qty, supplier,
-                         cost, "Stock purchase", "", when)
+                         cost, "Stock purchase", "", when,
+                         branch_id=branch_id)
 
 
-def adjust_stock(state, product_id, qty_change, reason=""):
+def adjust_stock(state, product_id, qty_change, reason="",
+                 branch_id=""):
     """Stock adjustment: qty_change can be + or - (damage, count…)."""
     p = find_product(state, product_id)
     if not p:
@@ -234,9 +382,11 @@ def adjust_stock(state, product_id, qty_change, reason=""):
     qty_change = float(qty_change)
     if qty_change == 0:
         raise ValueError("Adjustment quantity cannot be 0.")
-    p["stock"] = max(0.0, float(p.get("stock") or 0) + qty_change)
+    branch_id = resolve_branch_id(state, branch_id)
+    add_branch_stock(state, p, branch_id, qty_change)
     return _ledger_entry(state, p, "Adjustment", qty_change,
-                         reason=reason or "Manual adjustment")
+                         reason=reason or "Manual adjustment",
+                         branch_id=branch_id)
 
 
 def set_manual_out(state, product_id, out=True):
@@ -248,17 +398,20 @@ def set_manual_out(state, product_id, out=True):
     return p
 
 
-def stock_history(state, product_id=""):
+def stock_history(state, product_id="", branch_id=""):
     rows = state.get("stock_ledger", [])
     if product_id:
         rows = [r for r in rows if r.get("product_id") == product_id]
+    if branch_id and branch_id != "All":
+        rows = [r for r in rows
+                if r.get("branch_id", DEFAULT_BRANCH_ID) == branch_id]
     return list(reversed(rows))
 
 
-def stock_value_report(state):
+def stock_value_report(state, branch_id=None):
     rows, total_cost, total_sale = [], 0.0, 0.0
     for p in state["products"]:
-        stock = float(p.get("stock") or 0)
+        stock = product_branch_stock(p, branch_id)
         cost = float(p.get("cost_price") or 0)
         sale = effective_price(p)
         rows.append({"product_id": p["id"], "name": p["name"],
@@ -266,28 +419,31 @@ def stock_value_report(state):
                      "cost_price": cost, "sale_price": sale,
                      "value_cost": round(stock * cost, 2),
                      "value_sale": round(stock * sale, 2),
-                     "out": is_out_of_stock(p)})
+                     "out": is_out_of_stock(p, branch_id)})
         total_cost += stock * cost
         total_sale += stock * sale
     return {"rows": rows, "total_cost": round(total_cost, 2),
             "total_sale": round(total_sale, 2),
-            "out_count": len(out_of_stock_products(state)),
-            "low_count": len(low_stock_products(state))}
+            "out_count": len(out_of_stock_products(state, branch_id)),
+            "low_count": len(low_stock_products(
+                state, branch_id=branch_id))}
 
 
 
-def inventory_dashboard(state, today=None):
+def inventory_dashboard(state, today=None, branch_id=None):
     """Inventory aggregates for Admin -> Inventory dashboard."""
     today = today or date.today()
     today_s = today.isoformat()
     products = [x for x in state["products"] if not x.get("hidden")]
-    rep = stock_value_report(state)
-    units = round(sum(float(x.get("stock") or 0) for x in products), 2)
+    rep = stock_value_report(
+        state, None if branch_id == "All" else branch_id)
+    units = round(sum(product_branch_stock(x, branch_id)
+                      for x in products), 2)
     # category-wise
     cats = {}
     for x in products:
         cat = normalize_category(x.get("category"))
-        stock = float(x.get("stock") or 0)
+        stock = product_branch_stock(x, branch_id)
         c = cats.setdefault(cat, {"category": cat, "products": 0,
                                   "units": 0.0, "value_cost": 0.0,
                                   "value_sale": 0.0})
@@ -304,12 +460,15 @@ def inventory_dashboard(state, today=None):
             state.get("bills", [])):
         if doc.get("status") in ("Cancelled", "Void"):
             continue
+        if branch_id and branch_id != "All" and doc.get(
+                "branch_id", DEFAULT_BRANCH_ID) != branch_id:
+            continue
         for line in doc.get("items", []):
             pid = line.get("product_id") or line.get("name")
             sold[pid] = sold.get(pid, 0.0) + float(line.get("qty") or 0)
     rows = []
     for x in products:
-        stock = float(x.get("stock") or 0)
+        stock = product_branch_stock(x, branch_id)
         rows.append({"product_id": x["id"], "name": x["name"],
                      "category": normalize_category(x.get("category")),
                      "stock": stock, "unit": x["unit"],
@@ -319,15 +478,18 @@ def inventory_dashboard(state, today=None):
                          x.get("cost_price") or 0), 2),
                      "value_sale": round(stock * effective_price(x), 2),
                      "sold_qty": sold.get(x["id"], sold.get(x["name"], 0.0)),
-                     "out": is_out_of_stock(x),
+                     "out": is_out_of_stock(x, branch_id),
                      "expiry_date": x.get("expiry_date", ""),
                      "supplier": x.get("supplier", "")})
-    low = [x for x in low_stock_products(state)
-           if not is_out_of_stock(x)]
+    low = [x for x in low_stock_products(state, branch_id=branch_id)
+           if not is_out_of_stock(x, branch_id)]
     near = near_expiry_products(state, days=30, today=today)
     # today's stock in/out from ledger
     in_today = out_today = 0.0
     for e in state.get("stock_ledger", []):
+        if branch_id and branch_id != "All" and e.get(
+                "branch_id", DEFAULT_BRANCH_ID) != branch_id:
+            continue
         if str(e.get("created_at", ""))[:10] == today_s:
             q = float(e.get("qty_change") or 0)
             if q > 0:
@@ -346,15 +508,15 @@ def inventory_dashboard(state, today=None):
         "stock_in_today": round(in_today, 2),
         "stock_out_today": round(out_today, 2),
         "by_category": by_category, "rows": rows,
-        "low_stock": low, "out_of_stock": out_of_stock_products(state),
+        "low_stock": low, "out_of_stock": out_of_stock_products(state, branch_id),
         "near_expiry": near,
         "top_value": sorted(rows, key=lambda r: -r["value_sale"])[:10],
         "dead_stock": dead,
-        "recent_movements": stock_history(state)[:15],
+        "recent_movements": stock_history(state, branch_id=branch_id or "")[:15],
     }
 
 
-def inventory_csv(state):
+def inventory_csv(state, branch_id=None):
     """Inventory download: one row per product (Excel-ready CSV)."""
     import csv as _csv
     import io as _io
@@ -363,7 +525,7 @@ def inventory_csv(state):
     w.writerow(["Product", "Category", "Stock", "Unit", "Status",
                 "Cost price", "Sale price", "Value (cost)",
                 "Value (sale)", "Sold qty", "Expiry date", "Supplier"])
-    for r in inventory_dashboard(state)["rows"]:
+    for r in inventory_dashboard(state, branch_id=branch_id)["rows"]:
         w.writerow([r["name"], r["category"], r["stock"], r["unit"],
                     "Out of stock" if r["out"] else "In stock",
                     r["cost_price"], r["sale_price"], r["value_cost"],
@@ -456,6 +618,9 @@ def receipt_text(state, order):
                  " · %s · %s" % (order.get("slot_date", ""),
                                  order.get("time_slot", ""))
                  if order.get("time_slot") else ""),
+             "Branch: %s" % (order.get("branch_name")
+                             or branch_name(
+                                 state, order.get("branch_id", ""))),
              "-" * 32]
     for l in order["items"]:
         lines.append("%s x %s = %s" % (
@@ -475,6 +640,9 @@ def receipt_text(state, order):
     lines += ["TOTAL: %s" % money(state, order["total"])]
     if order.get("payment_method"):
         lines.append("Payment: %s" % order["payment_method"])
+        if order["payment_method"] == "Bank transfer" \
+                and not str(order["id"]).startswith("BILL"):
+            lines.append(payment_instruction(state, order))
     lines.append("Paid: %s" % money(state, order.get("paid", 0)))
     if float(order.get("paid", 0)) > float(order["total"]):
         lines.append("Change: %s" % money(
@@ -539,9 +707,12 @@ def print_packing_html(state, order):
                        packing_slip_text(state, order))
 
 
-def sales_report(state):
+def sales_report(state, branch_id=""):
     by_day, by_cat, top, customers = {}, {}, {}, {}
-    docs = list(state["orders"]) + list(state.get("bills", []))
+    docs = [d for d in list(state["orders"])
+            + list(state.get("bills", []))
+            if not branch_id or branch_id == "All" or d.get(
+                "branch_id", DEFAULT_BRANCH_ID) == branch_id]
     for o in docs:
         if o["status"] in ("Cancelled", "Void"):
             continue
@@ -618,6 +789,103 @@ def change_admin_password(state, current, new):
     return True
 
 
+# ---------------------------------------------------------- sub-admins
+def create_sub_admin(state, username, password, branch_id,
+                     permissions):
+    username = (username or "").strip()
+    if not username:
+        raise ValueError("Username is needed.")
+    if len(password or "") < 4:
+        raise ValueError("Password must be 4+ characters.")
+    if username.lower() == (state["settings"].get(
+            "admin_username") or "").lower():
+        raise ValueError("Username already used by main admin.")
+    if any(u["username"].lower() == username.lower()
+           for u in state.get("sub_admins", [])):
+        raise ValueError("Username already exists.")
+    branch_id = resolve_branch_id(state, branch_id)
+    perms = [x for x in (permissions or []) if x in ADMIN_PERMISSIONS]
+    salt, digest = hash_password(password)
+    n = state["counters"].get("sub_admin", 1)
+    state["counters"]["sub_admin"] = n + 1
+    user = {"id": "SUB-%03d" % n, "username": username,
+            "salt": salt, "hash": digest, "branch_id": branch_id,
+            "permissions": perms, "active": True,
+            "created_at": _now()}
+    state.setdefault("sub_admins", []).append(user)
+    return user
+
+
+def update_sub_admin(state, sub_id, branch_id=None, permissions=None,
+                     active=None, password=""):
+    for u in state.get("sub_admins", []):
+        if u["id"] == sub_id:
+            if branch_id:
+                u["branch_id"] = resolve_branch_id(state, branch_id)
+            if permissions is not None:
+                u["permissions"] = [x for x in permissions
+                                    if x in ADMIN_PERMISSIONS]
+            if active is not None:
+                u["active"] = bool(active)
+            if password:
+                if len(password) < 4:
+                    raise ValueError("Password must be 4+ characters.")
+                u["salt"], u["hash"] = hash_password(password)
+            return u
+    raise ValueError("Sub-admin not found.")
+
+
+def delete_sub_admin(state, sub_id):
+    state["sub_admins"] = [u for u in state.get("sub_admins", [])
+                           if u["id"] != sub_id]
+    return True
+
+
+def check_login(state, username, password):
+    """Returns user dict for main/sub admin, else None."""
+    if check_admin(state, username, password):
+        return {"role": "main",
+                "username": state["settings"]["admin_username"],
+                "branch_id": "All",
+                "permissions": list(ADMIN_PERMISSIONS)}
+    for u in state.get("sub_admins", []):
+        if not u.get("active", True):
+            continue
+        if u["username"].lower() != (username or "").strip().lower():
+            continue
+        _, digest = hash_password(password or "", u["salt"])
+        if hmac.compare_digest(digest, u["hash"]):
+            return {"role": "sub", "id": u["id"],
+                    "username": u["username"],
+                    "branch_id": u["branch_id"],
+                    "permissions": list(u.get("permissions", []))}
+    return None
+
+
+def can_access(user, section):
+    if not user:
+        return False
+    if user.get("role") == "main":
+        return True
+    return section in (user.get("permissions") or [])
+
+
+def allowed_sections(user):
+    return [x for x in ADMIN_PERMISSIONS if can_access(user, x)]
+
+
+def record_login(state, user):
+    entry = {"username": user["username"], "role": user["role"],
+             "branch_id": user.get("branch_id", "All"),
+             "branch_name": "All branches"
+             if user.get("branch_id") == "All"
+             else branch_name(state, user.get("branch_id")),
+             "time": _now()}
+    state.setdefault("login_log", []).append(entry)
+    state["login_log"] = state["login_log"][-100:]
+    return entry
+
+
 # ------------------------------------------------------------- products
 def find_product(state, product_id):
     for p in state["products"]:
@@ -655,7 +923,8 @@ def visible_products(state, category="All", search="",
 
 def add_product(state, name, category, price, unit, stock,
                 image_url="", offer_price=0.0, featured=False,
-                expiry_date="", supplier="", cost_price=0.0):
+                expiry_date="", supplier="", cost_price=0.0,
+                branch_id=""):
     name = (name or "").strip()
     if not name:
         raise ValueError("Product name is needed.")
@@ -670,11 +939,14 @@ def add_product(state, name, category, price, unit, stock,
          "featured": bool(featured),
          "expiry_date": (expiry_date or "").strip(),
          "supplier": (supplier or "").strip(),
-         "manual_out": False, "cost_price": float(cost_price or 0)}
+         "manual_out": False, "cost_price": float(cost_price or 0),
+         "branch_stock": {resolve_branch_id(state, branch_id):
+                          float(stock)}}
     state["products"].append(p)
     if float(stock or 0):
         _ledger_entry(state, p, "Opening stock", float(stock),
-                      supplier, cost_price, "Product added")
+                      supplier, cost_price, "Product added",
+                      branch_id=resolve_branch_id(state, branch_id))
     return p
 
 
@@ -687,17 +959,22 @@ def update_product(state, product_id, **fields):
             p[k] = str(fields[k] or "").strip()
     if "category" in fields:
         p["category"] = normalize_category(fields["category"])
-    old_stock = float(p.get("stock") or 0)
-    for k in ("price", "stock", "offer_price", "cost_price"):
+    branch_id = resolve_branch_id(state, fields.get("branch_id", ""))
+    old_stock = product_branch_stock(p, branch_id)
+    for k in ("price", "offer_price", "cost_price"):
         if k in fields:
             p[k] = float(fields[k] or 0)
+    if "stock" in fields:
+        set_branch_stock(state, p, branch_id,
+                         float(fields["stock"] or 0))
     for k in ("hidden", "featured", "manual_out"):
         if k in fields:
             p[k] = bool(fields[k])
-    if "stock" in fields and float(p["stock"]) != old_stock:
+    if "stock" in fields and product_branch_stock(
+            p, branch_id) != old_stock:
         _ledger_entry(state, p, "Adjustment",
-                      float(p["stock"]) - old_stock,
-                      reason="Manual stock edit")
+                      product_branch_stock(p, branch_id) - old_stock,
+                      reason="Manual stock edit", branch_id=branch_id)
     p["starter"] = False
     return p
 
@@ -709,7 +986,7 @@ def delete_product(state, product_id):
 
 
 def bulk_edit_products(state, category="All", price_percent=0.0,
-                       stock_add=0.0):
+                       stock_add=0.0, branch_id=""):
     """Admin bulk edit: % price change and/or stock add by category."""
     changed = 0
     for p in state["products"]:
@@ -724,10 +1001,10 @@ def bulk_edit_products(state, category="All", price_percent=0.0,
                     float(p["offer_price"])
                     * (1 + float(price_percent) / 100), 2)
         if stock_add:
-            p["stock"] = max(0.0, float(p["stock"])
-                             + float(stock_add))
+            add_branch_stock(state, p, branch_id, float(stock_add))
             _ledger_entry(state, p, "Adjustment", float(stock_add),
-                          reason="Bulk stock edit")
+                          reason="Bulk stock edit",
+                          branch_id=resolve_branch_id(state, branch_id))
         p["starter"] = False
         changed += 1
     return changed
@@ -752,13 +1029,15 @@ def cart_lines(state, cart):
     return lines
 
 
-def cart_total(state, cart, fulfilment="Delivery", coupon_code=""):
+def cart_total(state, cart, fulfilment="Delivery", coupon_code="",
+               branch_id=""):
     lines = cart_lines(state, cart)
     subtotal = round(sum(l["total"] for l in lines), 2)
     discount = coupon_discount(state, coupon_code, subtotal)
     free_above = float(state["settings"].get(
         "free_delivery_above") or 0)
-    delivery = float(state["settings"].get("delivery_charge") or 0) \
+    delivery = float(branch_setting(state, branch_id,
+                                    "delivery_charge") or 0) \
         if (fulfilment == "Delivery" and lines) else 0.0
     if free_above and subtotal - discount >= free_above:
         delivery = 0.0
@@ -773,7 +1052,8 @@ def cart_total(state, cart, fulfilment="Delivery", coupon_code=""):
 # --------------------------------------------------------------- orders
 def place_order(state, cart, name, phone, address="",
                 fulfilment="Delivery", note="", slot_date="",
-                time_slot="", coupon_code="", now=None):
+                time_slot="", coupon_code="", now=None,
+                payment_method="", branch_id=""):
     name = (name or "").strip()
     phone = (phone or "").strip()
     if not name or not phone:
@@ -782,6 +1062,10 @@ def place_order(state, cart, name, phone, address="",
         fulfilment = "Delivery"
     if fulfilment == "Delivery" and not (address or "").strip():
         raise ValueError("Delivery address is needed.")
+    options = payment_options(state, fulfilment)
+    payment_method = (payment_method or options[0]).strip()
+    if payment_method not in options:
+        raise ValueError("Please choose a valid payment method.")
     slot_date = str(slot_date or "").strip()
     time_slot = (time_slot or "").strip()
     if time_slot and time_slot not in get_time_slots(state):
@@ -795,20 +1079,23 @@ def place_order(state, cart, name, phone, address="",
         if chosen < today:
             raise ValueError("Date cannot be in the past.")
         slot_date = chosen.isoformat()
-    calc = cart_total(state, cart, fulfilment, coupon_code)
+    branch_id = resolve_branch_id(state, branch_id)
+    calc = cart_total(state, cart, fulfilment, coupon_code, branch_id)
     if not calc["lines"]:
         raise ValueError("Cart is empty.")
-    min_order = float(state["settings"].get("min_order") or 0)
+    min_order = float(branch_setting(state, branch_id,
+                                     "min_order") or 0)
     if calc["subtotal"] < min_order:
         raise ValueError("Minimum order is %s."
                          % money(state, min_order))
     for line in calc["lines"]:
         p = find_product(state, line["product_id"])
-        if p and is_out_of_stock(p):
+        if p and is_out_of_stock(p, branch_id):
             raise ValueError("%s is out of stock." % p["name"])
-        if p and float(p["stock"]) < line["qty"]:
+        if p and product_branch_stock(p, branch_id) < line["qty"]:
             raise ValueError("Only %s %s of %s in stock."
-                             % (p["stock"], p["unit"], p["name"]))
+                             % (product_branch_stock(p, branch_id),
+                                p["unit"], p["name"]))
     n = state["counters"]["order"]
     state["counters"]["order"] = n + 1
     order = {
@@ -821,6 +1108,9 @@ def place_order(state, cart, name, phone, address="",
         "coupon_code": calc["coupon_code"],
         "slot_date": slot_date, "time_slot": time_slot,
         "delivery_charge": calc["delivery_charge"],
+        "payment_method": payment_method,
+        "branch_id": branch_id,
+        "branch_name": branch_name(state, branch_id),
         "total": calc["total"], "paid": 0.0,
         "status": "Pending", "stock_deducted": False,
     }
@@ -855,9 +1145,12 @@ def lookup_order(state, order_id, phone):
 
 
 def filter_orders(state, status="All", slot_date="",
-                  time_slot="All"):
+                  time_slot="All", branch_id=""):
     out = []
     for o in reversed(state["orders"]):
+        if branch_id and branch_id != "All" and o.get(
+                "branch_id", DEFAULT_BRANCH_ID) != branch_id:
+            continue
         if status != "All" and o["status"] != status:
             continue
         if slot_date and o.get("slot_date") != str(slot_date):
@@ -881,17 +1174,21 @@ def set_order_status(state, order_id, status):
         for line in o["items"]:
             p = find_product(state, line["product_id"])
             if p:
-                p["stock"] = max(0.0, float(p["stock"]) - line["qty"])
+                add_branch_stock(state, p, o.get("branch_id", ""),
+                                 -line["qty"])
                 _ledger_entry(state, p, "Order sale", -line["qty"],
-                              reason="Order confirmed", ref=o["id"])
+                              reason="Order confirmed", ref=o["id"],
+                              branch_id=o.get("branch_id", ""))
         o["stock_deducted"] = True
     if status == "Cancelled" and o.get("stock_deducted"):
         for line in o["items"]:
             p = find_product(state, line["product_id"])
             if p:
-                p["stock"] = float(p["stock"]) + line["qty"]
+                add_branch_stock(state, p, o.get("branch_id", ""),
+                                 line["qty"])
                 _ledger_entry(state, p, "Order cancel", line["qty"],
-                              reason="Order cancelled", ref=o["id"])
+                              reason="Order cancelled", ref=o["id"],
+                              branch_id=o.get("branch_id", ""))
         o["stock_deducted"] = False
     o["status"] = status
     return o
@@ -924,20 +1221,22 @@ def bill_calc(state, cart, discount_percent=0.0, paid=0.0):
 
 def create_bill(state, cart, customer_name="", phone="",
                 discount_percent=0.0, payment_method="Cash",
-                paid=0.0):
+                paid=0.0, branch_id=""):
     """POS-style walk-in bill: stock decreases, BILL-1001…"""
     calc = bill_calc(state, cart, discount_percent, paid)
     if not calc["lines"]:
         raise ValueError("Bill is empty. Add products first.")
     if payment_method not in PAYMENT_METHODS:
         payment_method = "Cash"
+    branch_id = resolve_branch_id(state, branch_id)
     for line in calc["lines"]:
         p = find_product(state, line["product_id"])
-        if p and is_out_of_stock(p):
+        if p and is_out_of_stock(p, branch_id):
             raise ValueError("%s is out of stock." % p["name"])
-        if p and float(p["stock"]) < line["qty"]:
+        if p and product_branch_stock(p, branch_id) < line["qty"]:
             raise ValueError("Only %s %s of %s in stock."
-                             % (p["stock"], p["unit"], p["name"]))
+                             % (product_branch_stock(p, branch_id),
+                                p["unit"], p["name"]))
     state["counters"].setdefault("bill", 1001)
     n = state["counters"]["bill"]
     state["counters"]["bill"] = n + 1
@@ -954,13 +1253,16 @@ def create_bill(state, cart, customer_name="", phone="",
             "paid": calc["paid"], "change": calc["change"],
             "due": calc["due"], "payment_method": payment_method,
             "status": "Paid" if calc["due"] <= 0 else "Due",
+            "branch_id": branch_id,
+            "branch_name": branch_name(state, branch_id),
             "stock_deducted": True}
     for line in calc["lines"]:
         p = find_product(state, line["product_id"])
         if p:
-            p["stock"] = max(0.0, float(p["stock"]) - line["qty"])
+            add_branch_stock(state, p, branch_id, -line["qty"])
             _ledger_entry(state, p, "Bill sale", -line["qty"],
-                          reason="Quick bill", ref=bill["id"])
+                          reason="Quick bill", ref=bill["id"],
+                          branch_id=branch_id)
     state.setdefault("bills", []).append(bill)
     return bill
 
@@ -983,19 +1285,25 @@ def void_bill(state, bill_id):
         for line in b["items"]:
             p = find_product(state, line["product_id"])
             if p:
-                p["stock"] = float(p["stock"]) + line["qty"]
+                add_branch_stock(state, p, b.get("branch_id", ""),
+                                 line["qty"])
                 _ledger_entry(state, p, "Bill void", line["qty"],
-                              reason="Bill voided", ref=b["id"])
+                              reason="Bill voided", ref=b["id"],
+                              branch_id=b.get("branch_id", ""))
         b["stock_deducted"] = False
     b["status"] = "Void"
     return b
 
 
-def dashboard_summary(state, today=None):
+def dashboard_summary(state, today=None, branch_id=""):
     today = today or datetime.now().date().isoformat()
-    orders = state["orders"]
+    orders = [o for o in state["orders"]
+              if not branch_id or branch_id == "All" or o.get(
+                  "branch_id", DEFAULT_BRANCH_ID) == branch_id]
     bills = [b for b in state.get("bills", [])
-             if b["status"] != "Void"]
+             if b["status"] != "Void"
+             and (not branch_id or branch_id == "All" or b.get(
+                 "branch_id", DEFAULT_BRANCH_ID) == branch_id)]
     live = [o for o in orders if o["status"] != "Cancelled"] + bills
     return {
         "today_bills": sum(1 for b in bills
@@ -1003,7 +1311,7 @@ def dashboard_summary(state, today=None):
         "today_billing_total": round(sum(
             b["total"] for b in bills
             if b["created_at"][:10] == today), 2),
-        "out_of_stock": len(out_of_stock_products(state)),
+        "out_of_stock": len(out_of_stock_products(state, branch_id or None)),
         "notify_pending": sum(
             1 for r in state.get("notify_requests", [])
             if not r.get("done")),
@@ -1018,7 +1326,7 @@ def dashboard_summary(state, today=None):
             sum(max(0.0, o["total"] - o.get("paid", 0))
                 for o in live), 2),
         "products": len(state["products"]),
-        "low_stock": len(low_stock_products(state)),
+        "low_stock": len(low_stock_products(state, branch_id=branch_id or None)),
         "near_expiry": len(near_expiry_products(state)),
         "today_slot_orders": sum(
             1 for o in orders if o.get("slot_date") == today),
@@ -1032,6 +1340,115 @@ def whatsapp_link(phone, text=""):
     from urllib.parse import quote
     return "https://wa.me/%s%s" % (
         digits, ("?text=" + quote(text)) if text else "")
+
+
+# --------------------------------------------------------- online order
+def bank_transfer_ready(state):
+    """Transfer is offered only after admin fills bank details."""
+    s = state["settings"]
+    return bool((s.get("bank_account") or "").strip()
+                or (s.get("bank_iban") or "").strip())
+
+
+def payment_options(state, fulfilment="Delivery"):
+    when = "delivery" if fulfilment == "Delivery" else "pickup"
+    opts = ["Cash on " + when, "Card on " + when]
+    if bank_transfer_ready(state):
+        opts.append("Bank transfer")
+    return opts
+
+
+def payment_instruction(state, order):
+    method = order.get("payment_method") or "Cash on delivery"
+    total = money(state, order.get("total", 0))
+    if method == "Bank transfer":
+        s = state["settings"]
+        bits = ["Please transfer %s to:" % total]
+        if (s.get("bank_name") or "").strip():
+            bits.append("Bank: " + s["bank_name"].strip())
+        if (s.get("bank_account") or "").strip():
+            bits.append("Account: " + s["bank_account"].strip())
+        if (s.get("bank_iban") or "").strip():
+            bits.append("IBAN: " + s["bank_iban"].strip())
+        bits.append("Write your Order ID %s in the transfer note."
+                    % order.get("id", ""))
+        return "\n".join(bits)
+    if method.startswith("Card"):
+        return ("Pay %s by card when your order is %s."
+                % (total, "delivered"
+                   if order.get("fulfilment") == "Delivery"
+                   else "picked up"))
+    return ("Pay %s in Cash when your order is %s."
+            % (total, "delivered"
+               if order.get("fulfilment") == "Delivery"
+               else "picked up"))
+
+
+def payment_status(order):
+    total = float(order.get("total", 0))
+    paid = float(order.get("paid", 0))
+    pending = round(max(0.0, total - paid), 2)
+    if total > 0 and paid >= total:
+        label = "Paid"
+    elif paid > 0:
+        label = "Partly paid"
+    else:
+        label = "Payment pending"
+    return {"label": label, "paid": paid, "pending": pending,
+            "total": total}
+
+
+def pending_orders(state, branch_id=""):
+    """Newest pending online orders first (admin new-order notice)."""
+    return [o for o in reversed(state["orders"])
+            if o["status"] == "Pending"
+            and (not branch_id or branch_id == "All" or o.get(
+                "branch_id", DEFAULT_BRANCH_ID) == branch_id)]
+
+
+def order_whatsapp_text(state, order):
+    lines = ["Hello %s, I placed an online order."
+             % (state["settings"].get("shop_name") or "Supermarket"),
+             "Order ID: %s" % order["id"],
+             "Name: %s (%s)" % (order["customer_name"],
+                                order["phone"])]
+    for l in order["items"]:
+        lines.append("- %s x %s = %s" % (
+            l["name"], "%g" % float(l["qty"]),
+            money(state, l["total"])))
+    lines.append("Total: %s" % money(state, order["total"]))
+    lines.append("%s: %s %s" % (order["fulfilment"],
+                                order.get("slot_date", ""),
+                                order.get("time_slot", "")))
+    if order.get("address"):
+        lines.append("Address: " + order["address"])
+    lines.append("Payment: %s"
+                 % (order.get("payment_method")
+                    or "Cash on delivery"))
+    return "\n".join(lines)
+
+
+def reorder_cart(state, order, cart=None, branch_id=""):
+    """Add an old order's items to cart. Returns (cart, added, skipped)."""
+    cart = dict(cart or {})
+    added, skipped = [], []
+    for line in order.get("items", []):
+        p = find_product(state, line["product_id"])
+        branch_id = branch_id or order.get("branch_id", "")
+        if not p or p.get("hidden") or is_out_of_stock(p, branch_id):
+            skipped.append(line["name"])
+            continue
+        want = float(cart.get(p["id"], 0)) + float(line["qty"])
+        qty = min(want, product_branch_stock(p, branch_id))
+        if qty <= 0:
+            skipped.append(line["name"])
+            continue
+        cart[p["id"]] = qty
+        added.append(p["name"])
+        if qty < want:
+            skipped.append("%s (only %g in stock)"
+                           % (p["name"], qty))
+    return cart, added, skipped
 
 
 # -------------------------------------------------------------- storage
@@ -1095,6 +1512,17 @@ def _merge_defaults(state):
     state.setdefault("notify_requests", [])
     state.setdefault("counters", {"order": 1001, "product": 100})
     state["counters"].setdefault("bill", 1001)
+    state["counters"].setdefault("branch", 2)
+    state["counters"].setdefault("sub_admin", 1)
+    if not state.get("branches"):
+        state["branches"] = empty_state()["branches"]
+    state.setdefault("sub_admins", [])
+    state.setdefault("login_log", [])
+    for doc in list(state.get("orders", [])) + list(
+            state.get("bills", [])):
+        doc.setdefault("branch_id", DEFAULT_BRANCH_ID)
+        doc.setdefault("branch_name", branch_name(
+            state, doc["branch_id"]))
     for p in state.get("products", []):
         p["category"] = normalize_category(p.get("category"))
         p.setdefault("offer_price", 0.0)
@@ -1103,6 +1531,10 @@ def _merge_defaults(state):
         p.setdefault("supplier", "")
         p.setdefault("manual_out", False)
         p.setdefault("cost_price", 0.0)
+        if not p.get("branch_stock"):
+            p["branch_stock"] = {DEFAULT_BRANCH_ID:
+                                 float(p.get("stock") or 0)}
+        _sync_product_stock(p)
     return state
 
 
@@ -1255,16 +1687,56 @@ def _print_buttons(state, doc, packing=False):
             key="pack_" + doc["id"])
 
 
+def _shop_branch_id(state):
+    bid = st.session_state.get("branch_id", "")
+    bid = resolve_branch_id(state, bid)
+    st.session_state.branch_id = bid
+    return bid
+
+
+def _admin_user():
+    return st.session_state.get("admin_user") or {
+        "role": "main", "username": "Admin", "branch_id": "All",
+        "permissions": list(ADMIN_PERMISSIONS)}
+
+
+def _effective_admin_branch(state, branch_id):
+    """All is fine for viewing; writes go to default branch."""
+    return resolve_branch_id(state, branch_id) \
+        if branch_id != "All" else default_branch(state)["id"]
+
+
 def shop_page(state):
     s = state["settings"]
+    branches = branch_list(state, active_only=True)
+    branch_id = _shop_branch_id(state)
+    if len(branches) > 1:
+        labels = {b["id"]: "🏪 %s" % b["name"] for b in branches}
+        chosen = st.selectbox(
+            "Choose branch", list(labels),
+            index=list(labels).index(branch_id)
+            if branch_id in labels else 0,
+            format_func=lambda i: labels[i], key="shop_branch")
+        if chosen != branch_id:
+            st.session_state.branch_id = chosen
+            st.session_state.cart = {}
+            st.rerun()
+        branch_id = chosen
+    branch = find_branch(state, branch_id) or {}
+    phone = branch.get("phone") or s.get("shop_phone", "")
     st.markdown(
-        '<div class="hero"><h2>🛒 %s</h2><div>Order online — '
+        '<div class="hero"><h2>🛒 %s</h2><div>%s · Order online — '
         'delivery or pickup. Open %s-%s.%s</div></div>' % (
             s.get("shop_name") or "Supermarket",
-            s.get("open_time", "08:00"), s.get("close_time", "22:00"),
-            (" Call/WhatsApp: " + s["shop_phone"])
-            if s.get("shop_phone") else ""),
+            branch.get("name", "Main Branch"),
+            branch_setting(state, branch_id, "open_time")
+            or "08:00",
+            branch_setting(state, branch_id, "close_time")
+            or "22:00",
+            (" Call/WhatsApp: " + phone) if phone else ""),
         unsafe_allow_html=True)
+    if branch.get("address"):
+        st.caption("📍 " + branch["address"])
     if not shop_is_open(state):
         st.warning("🌙 Shop closed now — you can still order "
                    "for a later time slot.")
@@ -1302,7 +1774,7 @@ def shop_page(state):
     if not products:
         st.info("No products here yet. Please check again soon.")
     for p in products:
-        in_stock = not is_out_of_stock(p)
+        in_stock = not is_out_of_stock(p, branch_id)
         price = effective_price(p)
         on_offer = price < float(p["price"])
         with st.container(border=True):
@@ -1336,7 +1808,7 @@ def shop_page(state):
             c2.markdown("### %s" % _qty_text(qty))
             if c3.button("➕ Add", key="plus_" + p["id"],
                          disabled=not in_stock
-                         or qty >= float(p["stock"])):
+                         or qty >= product_branch_stock(p, branch_id)):
                 cart[p["id"]] = qty + 1
                 st.rerun()
             heart = "❤️" if p["id"] in wishlist else "🤍"
@@ -1366,7 +1838,7 @@ def shop_page(state):
                                     "when %s is back." % p["name"])
                             except ValueError as exc:
                                 st.error(str(exc))
-    calc = cart_total(state, cart)
+    calc = cart_total(state, cart, branch_id=branch_id)
     if calc["lines"]:
         st.success("🛒 Cart: %d item(s) · Subtotal %s"
                    % (len(calc["lines"]),
@@ -1377,7 +1849,8 @@ def shop_page(state):
             st.rerun()
 
 def cart_page(state):
-    st.header("🛒 Your cart")
+    branch_id = _shop_branch_id(state)
+    st.header("🛒 Your cart — %s" % branch_name(state, branch_id))
     cart = st.session_state.setdefault("cart", {})
     calc = cart_total(state, cart)
     if not calc["lines"]:
@@ -1412,21 +1885,48 @@ def cart_page(state):
     time_slot = c2.selectbox("%s time" % fulfilment,
                              get_time_slots(state))
     coupon_code = st.text_input("Coupon code (if you have one)")
-    calc = cart_total(state, cart, fulfilment, coupon_code)
+    calc = cart_total(state, cart, fulfilment, coupon_code,
+                      branch_id)
     if coupon_code.strip() and not calc["discount"]:
         st.caption("Coupon not valid for this order.")
+    min_order = float(branch_setting(state, branch_id,
+                                     "min_order") or 0)
+    free_above = float(state["settings"].get(
+        "free_delivery_above") or 0)
+    delivery_text = ("FREE" if fulfilment == "Delivery"
+                     and not calc["delivery_charge"]
+                     else money(state, calc["delivery_charge"]))
+    extra = ""
+    if min_order:
+        extra += "<br>Minimum order: <b>%s</b>" % money(
+            state, min_order)
+    if free_above and fulfilment == "Delivery":
+        if calc["delivery_charge"]:
+            extra += ("<br>Add <b>%s</b> more for FREE delivery"
+                      % money(state, free_above
+                              - (calc["subtotal"]
+                                 - calc["discount"])))
+        else:
+            extra += "<br>🚚 You got <b>FREE delivery</b>"
     st.markdown(
         '<div class="card">Subtotal: <b>%s</b>%s<br>Delivery '
-        'charge: <b>%s</b><br>Total to pay: <b>%s</b></div>' % (
+        'charge: <b>%s</b>%s<br>Total to pay: <b>%s</b></div>' % (
             money(state, calc["subtotal"]),
             ("<br>Coupon discount: <b>-%s</b>"
              % money(state, calc["discount"]))
             if calc["discount"] else "",
-            money(state, calc["delivery_charge"]),
+            delivery_text, extra,
             money(state, calc["total"])), unsafe_allow_html=True)
-    min_order = float(state["settings"].get("min_order") or 0)
     if min_order and calc["subtotal"] < min_order:
-        st.warning("Minimum order is %s." % money(state, min_order))
+        st.warning("Minimum order is %s. Add %s more to order."
+                   % (money(state, min_order),
+                      money(state, min_order - calc["subtotal"])))
+    payment_method = st.radio(
+        "💳 How will you pay?", payment_options(state, fulfilment),
+        horizontal=True)
+    if payment_method == "Bank transfer":
+        st.info("Bank details will show after you place the order.")
+    st.caption("No account needed — order as guest with your phone.")
     profile = st.session_state.setdefault("profile", {})
     with st.form("checkout"):
         name = st.text_input("Your name *",
@@ -1444,7 +1944,9 @@ def cart_page(state):
                 order = place_order(
                     state, cart, name, phone, address, fulfilment,
                     note, slot_date=slot_date.isoformat(),
-                    time_slot=time_slot, coupon_code=coupon_code)
+                    time_slot=time_slot, coupon_code=coupon_code,
+                    payment_method=payment_method,
+                    branch_id=branch_id)
                 st.session_state.profile = {
                     "name": name.strip(), "phone": phone.strip(),
                     "address": address.strip()}
@@ -1463,16 +1965,34 @@ def cart_page(state):
 def done_page(state):
     oid = st.session_state.get("last_order", "")
     order = find_order(state, oid)
-    st.success("🎉 Order placed!")
+    st.success("🎉 Order placed! Thank you.")
     if order:
+        st.markdown("# %s" % order["id"])
+        items = "<br>".join(
+            "%s × %s — %s" % (l["name"], _qty_text(l["qty"]),
+                              money(state, l["total"]))
+            for l in order["items"])
         st.markdown(
-            '<div class="card"><b>Order ID: %s</b><br>%s<br>'
-            'Status: %s<br>Total: %s<br>Keep your Order ID and '
-            'phone to check status.</div>' % (
-                order["id"], _order_when_text(state, order),
-                order["status"], money(state, order["total"])),
+            '<div class="card">%s<br>%s<br>Delivery charge: %s<br>'
+            '<b>Total to pay: %s</b><br>Branch: %s<br>'
+            'Status: <b>%s</b><br>'
+            'Keep your Order ID and phone to check status.</div>' % (
+                _order_when_text(state, order), items,
+                money(state, order["delivery_charge"]),
+                money(state, order["total"]),
+                order.get("branch_name")
+                or branch_name(state, order.get("branch_id", "")),
+                order["status"]),
             unsafe_allow_html=True)
+        st.info("💳 " + payment_instruction(state, order))
         st.write(_timeline(order))
+        shop_phone = state["settings"].get("shop_phone", "")
+        link = whatsapp_link(
+            shop_phone, order_whatsapp_text(state, order))
+        if link:
+            st.link_button("💬 Send order to shop on WhatsApp",
+                           link, type="primary",
+                           use_container_width=True)
         _print_buttons(state, order)
     if st.button("⬅ Back to shop", type="primary"):
         st.session_state.page = "shop"
@@ -1489,24 +2009,49 @@ def my_order_page(state):
     if submitted:
         order = lookup_order(state, oid, phone)
         if not order:
+            st.session_state.pop("my_order_id", None)
             st.error("Order not found. Check Order ID and phone.")
         else:
-            items = "<br>".join(
-                "%s × %s — %s" % (l["name"], _qty_text(l["qty"]),
-                                  money(state, l["total"]))
-                for l in order["items"])
-            st.markdown(
-                '<div class="card"><b>%s</b> · %s<br>%s<br>%s<br>'
-                'Delivery charge: %s<br><b>Total: %s</b> · Paid: %s'
-                '<br>Status: <b>%s</b></div>' % (
-                    order["id"], order["fulfilment"],
-                    _order_when_text(state, order), items,
-                    money(state, order["delivery_charge"]),
-                    money(state, order["total"]),
-                    money(state, order.get("paid", 0)),
-                    order["status"]), unsafe_allow_html=True)
-            st.write(_timeline(order))
-            _print_buttons(state, order)
+            st.session_state.my_order_id = order["id"]
+    order = find_order(state, st.session_state.get("my_order_id", ""))
+    if order:
+        items = "<br>".join(
+            "%s × %s — %s" % (l["name"], _qty_text(l["qty"]),
+                              money(state, l["total"]))
+            for l in order["items"])
+        pay = payment_status(order)
+        st.markdown(
+            '<div class="card"><b>%s</b> · %s<br>%s<br>%s<br>'
+            'Delivery charge: %s<br><b>Total: %s</b><br>'
+            'Payment: %s · <b>%s</b> · Paid: %s · Pending: %s<br>'
+            'Status: <b>%s</b></div>' % (
+                order["id"], order["fulfilment"],
+                _order_when_text(state, order), items,
+                money(state, order["delivery_charge"]),
+                money(state, order["total"]),
+                order.get("payment_method") or "Cash on delivery",
+                pay["label"], money(state, pay["paid"]),
+                money(state, pay["pending"]),
+                order["status"]), unsafe_allow_html=True)
+        st.write(_timeline(order))
+        if pay["pending"] > 0:
+            st.info("💳 " + payment_instruction(state, order))
+        if st.button("🔁 Reorder — add same items to cart",
+                     type="primary", use_container_width=True):
+            st.session_state.branch_id = resolve_branch_id(
+                state, order.get("branch_id", ""))
+            cart, added, skipped = reorder_cart(
+                state, order, st.session_state.setdefault("cart", {}))
+            st.session_state.cart = cart
+            if added:
+                st.success("Added to cart: " + ", ".join(added))
+            if skipped:
+                st.warning("Not added (out of stock): "
+                           + ", ".join(skipped))
+            if added:
+                st.session_state.page = "cart"
+                st.rerun()
+        _print_buttons(state, order)
 
 
 def admin_login_page(state):
@@ -1524,8 +2069,11 @@ def admin_login_page(state):
                 else:
                     try:
                         create_admin(state, username, password)
+                        user = check_login(state, username, password)
+                        record_login(state, user)
                         _save(state)
                         st.session_state.admin = True
+                        st.session_state.admin_user = user
                         st.rerun()
                     except ValueError as exc:
                         st.error(str(exc))
@@ -1534,15 +2082,24 @@ def admin_login_page(state):
         username = st.text_input("Username")
         password = st.text_input("Password", type="password")
         if st.form_submit_button("Login", type="primary"):
-            if check_admin(state, username, password):
+            user = check_login(state, username, password)
+            if user:
+                record_login(state, user)
+                _save(state)
                 st.session_state.admin = True
+                st.session_state.admin_user = user
                 st.rerun()
             else:
                 st.error("Wrong username or password.")
 
 
-def admin_orders(state):
+def admin_orders(state, branch_id="All", user=None):
     st.subheader("📋 Orders")
+    new_orders = pending_orders(state, branch_id)
+    if new_orders:
+        st.error("🔔 %d NEW order(s) waiting! Newest: %s" % (
+            len(new_orders),
+            ", ".join(o["id"] for o in new_orders[:5])))
     show = st.selectbox("Show", ["All"] + ORDER_STATUSES)
     c1, c2, c3 = st.columns(3)
     use_date = c1.checkbox("Filter by date")
@@ -1552,14 +2109,20 @@ def admin_orders(state):
                                ["All"] + get_time_slots(state))
     orders = filter_orders(
         state, show,
-        filter_date.isoformat() if use_date else "", slot_filter)
+        filter_date.isoformat() if use_date else "", slot_filter,
+        branch_id)
     if not orders:
         st.info("No orders here yet.")
     for o in orders:
         with st.container(border=True):
-            st.markdown("**%s** · %s · %s" % (
-                o["id"], o["status"], o["fulfilment"]))
-            st.write("%s · 📞 %s" % (o["customer_name"], o["phone"]))
+            st.markdown("**%s**%s · %s · %s" % (
+                o["id"],
+                " 🔔 NEW" if o["status"] == "Pending" else "",
+                o["status"], o["fulfilment"]))
+            st.write("%s · 📞 %s · 🏪 %s" % (
+                o["customer_name"], o["phone"],
+                o.get("branch_name") or branch_name(
+                    state, o.get("branch_id", ""))))
             st.caption(_order_when_text(state, o))
             st.caption(_timeline(o))
             if o.get("address"):
@@ -1574,6 +2137,9 @@ def admin_orders(state):
             st.write("Total %s · Paid %s · Pending %s" % (
                 money(state, o["total"]), money(state, o.get("paid", 0)),
                 money(state, pending)))
+            st.write("💳 Payment: %s · %s" % (
+                o.get("payment_method") or "Cash on delivery",
+                payment_status(o)["label"]))
             link = whatsapp_link(
                 o["phone"], "Hello %s, about your order %s (%s)."
                 % (o["customer_name"], o["id"], o["status"]))
@@ -1598,8 +2164,12 @@ def admin_orders(state):
                 st.rerun()
 
 
-def admin_products(state):
-    st.subheader("🧺 Products")
+def admin_products(state, branch_id="All", user=None):
+    write_branch = _effective_admin_branch(state, branch_id)
+    st.subheader("🧺 Products — %s" % (
+        "All branches (stock edits: %s)"
+        % branch_name(state, write_branch)
+        if branch_id == "All" else branch_name(state, branch_id)))
     if any(p.get("starter") for p in state["products"]):
         st.info("Starter products are on the shelf — edit prices/stock "
                 "or delete them, then add your own.")
@@ -1634,7 +2204,8 @@ def admin_products(state):
                         featured=featured,
                         expiry_date=expiry.isoformat()
                         if expiry else "", supplier=supplier,
-                        cost_price=cost_price)
+                        cost_price=cost_price,
+                        branch_id=write_branch)
                     _save(state)
                     st.success("Product added.")
                     st.rerun()
@@ -1648,8 +2219,9 @@ def admin_products(state):
                 "Price change % (example 10 or -5)", step=1.0)
             stock_add = c2.number_input("Add stock qty", step=1.0)
             if st.form_submit_button("Apply to products"):
-                changed = bulk_edit_products(state, bulk_cat, pct,
-                                             stock_add)
+                changed = bulk_edit_products(
+                    state, bulk_cat, pct, stock_add,
+                    branch_id=write_branch)
                 _save(state)
                 st.success("Updated %d product(s)." % changed)
                 st.rerun()
@@ -1660,7 +2232,8 @@ def admin_products(state):
         with st.expander("%s %s — %s/%s · stock %s%s" % (
                 CATEGORY_ICONS.get(p["category"], ""), p["name"],
                 money(state, p["price"]), p["unit"],
-                _qty_text(p["stock"]),
+                _qty_text(product_branch_stock(
+                    p, None if branch_id == "All" else branch_id)),
                 " · hidden" if p.get("hidden") else "")):
             with st.form("edit_" + p["id"]):
                 name = st.text_input("Name", value=p["name"])
@@ -1677,9 +2250,12 @@ def admin_products(state):
                 price = c3.number_input("Price", min_value=0.0,
                                         value=float(p["price"]),
                                         step=0.5)
-                stock = c4.number_input("Stock qty", min_value=0.0,
-                                        value=float(p["stock"]),
-                                        step=1.0)
+                stock = c4.number_input(
+                    "Stock qty (%s)" % branch_name(
+                        state, write_branch),
+                    min_value=0.0,
+                    value=float(product_branch_stock(
+                        p, write_branch)), step=1.0)
                 c5, c6 = st.columns(2)
                 offer = c5.number_input(
                     "Offer price (0 = no offer)", min_value=0.0,
@@ -1716,7 +2292,8 @@ def admin_products(state):
                         offer_price=offer, featured=featured,
                         expiry_date=expiry.isoformat()
                         if expiry else "", supplier=supplier,
-                        cost_price=cost_price)
+                        cost_price=cost_price,
+                        branch_id=write_branch)
                     _save(state)
                     st.success("Saved.")
                     st.rerun()
@@ -1740,8 +2317,10 @@ def admin_products(state):
                 st.rerun()
 
 
-def admin_billing(state):
-    st.subheader("🧾 Billing — quick bill (walk-in)")
+def admin_billing(state, branch_id="All", user=None):
+    write_branch = _effective_admin_branch(state, branch_id)
+    st.subheader("🧾 Billing — %s" % branch_name(
+        state, write_branch))
     bill_cart = st.session_state.setdefault("bill_cart", {})
     search = st.text_input("🔎 Search product to add",
                            key="bill_search")
@@ -1749,10 +2328,11 @@ def admin_billing(state):
         c1, c2 = st.columns([3, 1])
         c1.write("**%s** · %s/%s · stock %s%s" % (
             p["name"], money(state, effective_price(p)), p["unit"],
-            _qty_text(p["stock"]),
-            " · ❌ Out of stock" if is_out_of_stock(p) else ""))
+            _qty_text(product_branch_stock(p, write_branch)),
+            " · ❌ Out of stock"
+            if is_out_of_stock(p, write_branch) else ""))
         if c2.button("➕ Add", key="billadd_" + p["id"],
-                     disabled=is_out_of_stock(p)):
+                     disabled=is_out_of_stock(p, write_branch)):
             bill_cart[p["id"]] = bill_cart.get(p["id"], 0) + 1
             st.rerun()
     if bill_cart:
@@ -1799,7 +2379,7 @@ def admin_billing(state):
             try:
                 bill = create_bill(state, bill_cart, cust_name,
                                    cust_phone, discount_pct, payment,
-                                   paid)
+                                   paid, branch_id=write_branch)
                 _save(state)
                 st.session_state.bill_cart = {}
                 st.session_state.last_bill = bill["id"]
@@ -1817,7 +2397,9 @@ def admin_billing(state):
             last["id"], last["status"], money(state, last["total"])))
         _print_buttons(state, last)
     st.markdown("**All bills**")
-    bills = list(reversed(state.get("bills", [])))
+    bills = [b for b in reversed(state.get("bills", []))
+             if branch_id == "All" or b.get(
+                 "branch_id", DEFAULT_BRANCH_ID) == branch_id]
     if not bills:
         st.info("No bills yet.")
     for b in bills[:30]:
@@ -1840,24 +2422,33 @@ def admin_billing(state):
                 st.rerun()
 
 
-def admin_stock(state):
-    st.subheader("📦 Stock")
-    rep = stock_value_report(state)
+def admin_stock(state, branch_id="All", user=None):
+    write_branch = _effective_admin_branch(state, branch_id)
+    st.subheader("📦 Stock — %s" % (
+        "All branches" if branch_id == "All"
+        else branch_name(state, branch_id)))
+    rep = stock_value_report(
+        state, None if branch_id == "All" else branch_id)
     c1, c2 = st.columns(2)
     c1.metric("Stock value (cost)", money(state, rep["total_cost"]))
     c2.metric("Stock value (sale price)",
               money(state, rep["total_sale"]))
     st.caption("Out of stock: %d · Low stock: %d" % (
         rep["out_count"], rep["low_count"]))
-    out = out_of_stock_products(state)
+    out = out_of_stock_products(
+        state, None if branch_id == "All" else branch_id)
     if out:
         st.error("❌ Out of stock: " + ", ".join(
             p["name"] for p in out))
-    low = [p for p in low_stock_products(state)
-           if not is_out_of_stock(p)]
+    low = [p for p in low_stock_products(
+        state, branch_id=None if branch_id == "All" else branch_id)
+        if not is_out_of_stock(
+            p, None if branch_id == "All" else branch_id)]
     if low:
         st.warning("⚠️ Low stock: " + ", ".join(
-            "%s (%s)" % (p["name"], _qty_text(p["stock"]))
+            "%s (%s)" % (p["name"], _qty_text(
+                product_branch_stock(
+                    p, None if branch_id == "All" else branch_id)))
             for p in low))
     notify = [r for r in reversed(state.get("notify_requests", []))
               if not r.get("done")]
@@ -1878,7 +2469,8 @@ def admin_stock(state):
                 _save(state)
                 st.rerun()
     names = {p["id"]: "%s (stock %s %s)" % (
-        p["name"], _qty_text(p["stock"]), p["unit"])
+        p["name"], _qty_text(product_branch_stock(
+            p, write_branch)), p["unit"])
         for p in state["products"]}
     if not names:
         st.info("No products yet.")
@@ -1898,7 +2490,8 @@ def admin_stock(state):
                 try:
                     add_stock_purchase(
                         state, pid, qty, supplier, cost,
-                        when=when.isoformat())
+                        when=when.isoformat(),
+                        branch_id=write_branch)
                     _save(state)
                     st.success("Stock added.")
                     st.rerun()
@@ -1915,7 +2508,8 @@ def admin_stock(state):
                 "Reason (example: damaged, counted)")
             if st.form_submit_button("Save adjustment"):
                 try:
-                    adjust_stock(state, pid, qty_change, reason)
+                    adjust_stock(state, pid, qty_change, reason,
+                                 branch_id=write_branch)
                     _save(state)
                     st.success("Stock adjusted.")
                     st.rerun()
@@ -1931,8 +2525,11 @@ def admin_stock(state):
     for p in state["products"]:
         c1, c2 = st.columns([3, 1])
         c1.write("%s — stock %s %s%s" % (
-            p["name"], _qty_text(p["stock"]), p["unit"],
-            " · ❌ Out of stock" if is_out_of_stock(p) else ""))
+            p["name"], _qty_text(product_branch_stock(
+                p, None if branch_id == "All" else branch_id)),
+            p["unit"], " · ❌ Out of stock" if is_out_of_stock(
+                p, None if branch_id == "All" else branch_id)
+            else ""))
         if p.get("manual_out"):
             if c2.button("✅ Mark in stock", key="in_" + p["id"]):
                 set_manual_out(state, p["id"], False)
@@ -1947,7 +2544,7 @@ def admin_stock(state):
         "History for", [""] + list(names),
         format_func=lambda i: "All products" if not i else names[i],
         key="hist_pid")
-    rows = stock_history(state, hist_pid)
+    rows = stock_history(state, hist_pid, branch_id)
     if rows:
         st.table([{"Date": str(r["created_at"])[:16]
                    .replace("T", " "),
@@ -1962,9 +2559,11 @@ def admin_stock(state):
 
 
 
-def admin_inventory(state):
+def admin_inventory(state, branch_id="All", user=None):
     st.subheader("🗃️ Inventory dashboard")
-    inv = inventory_dashboard(state)
+    write_branch = _effective_admin_branch(state, branch_id)
+    inv = inventory_dashboard(
+        state, branch_id=None if branch_id == "All" else branch_id)
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Total products", inv["total_products"])
     c2.metric("Total stock units", _qty_text(inv["total_units"]))
@@ -1978,7 +2577,9 @@ def admin_inventory(state):
         _qty_text(inv["stock_in_today"]),
         _qty_text(inv["stock_out_today"])))
     st.download_button("⬇️ Download inventory CSV",
-                       inventory_csv(state),
+                       inventory_csv(
+                           state, None if branch_id == "All"
+                           else branch_id),
                        file_name="inventory.csv", mime="text/csv")
     st.markdown("**Category-wise stock**")
     if inv["by_category"]:
@@ -2002,7 +2603,8 @@ def admin_inventory(state):
             c1, c2 = st.columns([3, 1])
             note = (" · " + extra(x)) if extra else ""
             c1.write("%s — stock %s %s%s" % (
-                x["name"], _qty_text(x.get("stock") or 0),
+                x["name"], _qty_text(product_branch_stock(
+                    x, None if branch_id == "All" else branch_id)),
                 x["unit"], note))
             if x.get("manual_out"):
                 if c2.button("✅ Mark in", key="inv_in_" + x["id"]):
@@ -2044,7 +2646,8 @@ def admin_inventory(state):
     else:
         st.caption("No stock movements yet.")
     names = {x["id"]: "%s (stock %s %s)" % (
-        x["name"], _qty_text(x.get("stock") or 0), x["unit"])
+        x["name"], _qty_text(product_branch_stock(
+            x, write_branch)), x["unit"])
         for x in state["products"]}
     if names:
         with st.expander("➕ Quick add stock"):
@@ -2062,8 +2665,9 @@ def admin_inventory(state):
                                          key="inv_supplier")
                 if st.form_submit_button("Add stock", type="primary"):
                     try:
-                        add_stock_purchase(state, pid, qty, supplier,
-                                           cost)
+                        add_stock_purchase(
+                            state, pid, qty, supplier, cost,
+                            branch_id=write_branch)
                         _save(state)
                         st.success("Stock added.")
                         st.rerun()
@@ -2071,7 +2675,7 @@ def admin_inventory(state):
                         st.error(str(exc))
 
 
-def admin_settings(state):
+def admin_settings(state, branch_id="All", user=None):
     st.subheader("⚙️ Settings")
     s = state["settings"]
     with st.form("settings"):
@@ -2102,6 +2706,17 @@ def admin_settings(state):
         close_t = c6.time_input(
             "Shop close time",
             value=_parse_hm(s.get("close_time"), dtime(22, 0)))
+        st.markdown("**🏦 Bank transfer (online order)**")
+        st.caption("Fill bank details to show Bank transfer at "
+                   "checkout. Leave empty to hide it.")
+        bank_name = st.text_input(
+            "Bank name", value=s.get("bank_name", ""))
+        c7, c8 = st.columns(2)
+        bank_account = c7.text_input(
+            "Bank account number",
+            value=s.get("bank_account", ""))
+        bank_iban = c8.text_input(
+            "IBAN", value=s.get("bank_iban", ""))
         slots_text = st.text_area(
             "Order time slots (one per line)",
             value="\n".join(get_time_slots(state)))
@@ -2115,6 +2730,9 @@ def admin_settings(state):
                      low_stock_threshold=float(low_stock),
                      open_time=open_t.strftime("%H:%M"),
                      close_time=close_t.strftime("%H:%M"),
+                     bank_name=bank_name.strip(),
+                     bank_account=bank_account.strip(),
+                     bank_iban=bank_iban.strip(),
                      time_slots=[x.strip() for x in
                                  slots_text.splitlines()
                                  if x.strip()]
@@ -2122,6 +2740,148 @@ def admin_settings(state):
             _save(state)
             st.success("Settings saved.")
             st.rerun()
+    user = user or _admin_user()
+    if user.get("role") == "main":
+        with st.expander("🏪 Branches (multi branch)"):
+            for b in branch_list(state):
+                st.write("**%s** (%s) · %s · %s%s" % (
+                    b["name"], b["id"], b.get("address", ""),
+                    b.get("phone", ""),
+                    "" if b.get("active", True) else " · OFF"))
+                st.caption("Customer link: ?branch=%s&embed=true"
+                           % b["id"])
+                with st.form("edit_branch_" + b["id"]):
+                    bname = st.text_input("Branch name",
+                                          value=b["name"])
+                    baddr = st.text_input(
+                        "Address", value=b.get("address", ""))
+                    bphone = st.text_input(
+                        "Phone / WhatsApp", value=b.get("phone", ""))
+                    c1, c2 = st.columns(2)
+                    bdel = c1.number_input(
+                        "Delivery charge (-1 = shop setting)",
+                        value=float(b["delivery_charge"])
+                        if b.get("delivery_charge") is not None
+                        else -1.0, step=1.0)
+                    bmin = c2.number_input(
+                        "Minimum order (-1 = shop setting)",
+                        value=float(b["min_order"])
+                        if b.get("min_order") is not None else -1.0,
+                        step=1.0)
+                    c3, c4 = st.columns(2)
+                    bopen = c3.text_input(
+                        "Open time (HH:MM, blank = shop)",
+                        value=b.get("open_time", ""))
+                    bclose = c4.text_input(
+                        "Close time (HH:MM, blank = shop)",
+                        value=b.get("close_time", ""))
+                    bactive = st.checkbox(
+                        "Branch open/active",
+                        value=bool(b.get("active", True)))
+                    if st.form_submit_button("Save branch"):
+                        update_branch(
+                            state, b["id"], name=bname.strip(),
+                            address=baddr.strip(),
+                            phone=bphone.strip(),
+                            delivery_charge=None if bdel < 0
+                            else float(bdel),
+                            min_order=None if bmin < 0
+                            else float(bmin),
+                            open_time=bopen.strip(),
+                            close_time=bclose.strip(),
+                            active=bactive)
+                        _save(state)
+                        st.success("Branch saved.")
+                        st.rerun()
+            with st.form("add_branch"):
+                st.markdown("**➕ Add new branch**")
+                nname = st.text_input("New branch name")
+                naddr = st.text_input("New branch address")
+                nphone = st.text_input("New branch phone")
+                if st.form_submit_button("Add branch",
+                                         type="primary"):
+                    try:
+                        create_branch(state, nname, naddr, nphone)
+                        _save(state)
+                        st.success("Branch added. Add stock for "
+                                   "this branch in Stock tab.")
+                        st.rerun()
+                    except ValueError as exc:
+                        st.error(str(exc))
+        with st.expander("👥 Sub-admins (multi admin)"):
+            for u in state.get("sub_admins", []):
+                st.write("**%s** · 🏪 %s · %s · %s" % (
+                    u["username"],
+                    branch_name(state, u["branch_id"]),
+                    ", ".join(u.get("permissions", [])) or "none",
+                    "active" if u.get("active", True) else "OFF"))
+                with st.form("edit_sub_" + u["id"]):
+                    blabels = {b["id"]: b["name"]
+                               for b in branch_list(state)}
+                    ubranch = st.selectbox(
+                        "Branch", list(blabels),
+                        index=list(blabels).index(u["branch_id"])
+                        if u["branch_id"] in blabels else 0,
+                        format_func=lambda i: blabels[i])
+                    uperms = st.multiselect(
+                        "Permissions (tick sections)",
+                        ADMIN_PERMISSIONS,
+                        default=u.get("permissions", []))
+                    uactive = st.checkbox(
+                        "Active", value=bool(u.get("active", True)))
+                    unewpw = st.text_input(
+                        "New password (blank = keep)",
+                        type="password")
+                    if st.form_submit_button("Save sub-admin"):
+                        try:
+                            update_sub_admin(
+                                state, u["id"], ubranch, uperms,
+                                uactive, unewpw)
+                            _save(state)
+                            st.success("Saved.")
+                            st.rerun()
+                        except ValueError as exc:
+                            st.error(str(exc))
+                if st.button("🗑 Delete " + u["username"],
+                             key="delsub_" + u["id"]):
+                    delete_sub_admin(state, u["id"])
+                    _save(state)
+                    st.rerun()
+            with st.form("add_sub"):
+                st.markdown("**➕ Add sub-admin**")
+                suname = st.text_input("Username")
+                supw = st.text_input("Password", type="password")
+                blabels = {b["id"]: b["name"]
+                           for b in branch_list(state)}
+                subranch = st.selectbox(
+                    "Branch", list(blabels),
+                    format_func=lambda i: blabels[i],
+                    key="new_sub_branch")
+                superms = st.multiselect(
+                    "Permissions (tick sections)", ADMIN_PERMISSIONS,
+                    default=["Billing", "Orders"],
+                    key="new_sub_perms")
+                if st.form_submit_button("Add sub-admin",
+                                         type="primary"):
+                    try:
+                        create_sub_admin(state, suname, supw,
+                                         subranch, superms)
+                        _save(state)
+                        st.success("Sub-admin added.")
+                        st.rerun()
+                    except ValueError as exc:
+                        st.error(str(exc))
+        with st.expander("👀 Who logged in"):
+            logs = list(reversed(state.get("login_log", [])))
+            if logs:
+                st.table([{"User": x["username"],
+                           "Role": x["role"],
+                           "Branch": x.get("branch_name", ""),
+                           "Time": str(x["time"])[:16]
+                           .replace("T", " ")}
+                          for x in logs[:30]])
+            else:
+                st.caption("No logins recorded yet.")
     with st.expander("🎟️ Coupons"):
         for cpn in state.get("coupons", []):
             st.write("**%s** · %s %s · min %s · %s" % (
@@ -2157,24 +2917,26 @@ def admin_settings(state):
                     st.rerun()
                 except ValueError as exc:
                     st.error(str(exc))
-    with st.expander("🔑 Change admin password"):
-        with st.form("change_pw"):
-            current = st.text_input("Current password", type="password")
-            new = st.text_input("New password", type="password")
-            if st.form_submit_button("Change password"):
-                try:
-                    change_admin_password(state, current, new)
-                    _save(state)
-                    st.success("Password changed.")
-                except ValueError as exc:
-                    st.error(str(exc))
+    if user.get("role") == "main":
+     with st.expander("🔑 Change admin password"):
+         with st.form("change_pw"):
+             current = st.text_input("Current password", type="password")
+             new = st.text_input("New password", type="password")
+             if st.form_submit_button("Change password"):
+                 try:
+                     change_admin_password(state, current, new)
+                     _save(state)
+                     st.success("Password changed.")
+                 except ValueError as exc:
+                     st.error(str(exc))
 
 
 
-def admin_reports(state):
+def admin_reports(state, branch_id="All", user=None):
     st.subheader("📊 Reports")
-    summ = dashboard_summary(state)
-    sval = stock_value_report(state)
+    summ = dashboard_summary(state, branch_id=branch_id)
+    sval = stock_value_report(
+        state, None if branch_id == "All" else branch_id)
     st.markdown("**Billing & stock**")
     st.table([
         {"Item": "Today billing (%d bills)" % summ["today_bills"],
@@ -2187,7 +2949,7 @@ def admin_reports(state):
          "Amount": str(sval["out_count"])},
         {"Item": "Low stock products",
          "Amount": str(sval["low_count"])}])
-    rep_data = sales_report(state)
+    rep_data = sales_report(state, branch_id)
     st.markdown("**Sales by day**")
     if rep_data["by_day"]:
         st.table([{"Date": day, "Orders": v["orders"],
@@ -2221,14 +2983,43 @@ def admin_reports(state):
 
 
 def admin_page(state):
-    st.header("🏪 Admin")
-    summ = dashboard_summary(state)
+    user = _admin_user()
+    st.header("🏪 Admin — %s (%s)" % (user["username"],
+                                      user["role"]))
+    if user.get("role") == "main":
+        labels = {"All": "🌍 All branches"}
+        labels.update({b["id"]: "🏪 " + b["name"]
+                       for b in branch_list(state)})
+        current = st.session_state.get("admin_branch", "All")
+        branch_id = st.selectbox(
+            "Branch", list(labels),
+            index=list(labels).index(current)
+            if current in labels else 0,
+            format_func=lambda i: labels[i], key="admin_branch_sel")
+        st.session_state.admin_branch = branch_id
+        if branch_id == "All" and len(branch_list(state)) > 1:
+            st.markdown("**All branches summary**")
+            st.table([{"Branch": x["name"], "Orders": x["orders"],
+                       "Pending": x["pending"],
+                       "Sales": money(state, x["sales"]),
+                       "Stock units": _qty_text(x["stock_units"])}
+                      for x in branch_summary(state)])
+    else:
+        branch_id = user.get("branch_id", DEFAULT_BRANCH_ID)
+        st.info("🏪 Your branch: %s" % branch_name(state, branch_id))
+    summ = dashboard_summary(state, branch_id=branch_id)
     c1, c2 = st.columns(2)
     c1.metric("Today orders", summ["today_orders"])
     c2.metric("Pending", summ["pending"])
     c3, c4 = st.columns(2)
     c3.metric("Delivered", summ["delivered"])
     c4.metric("Sales total", money(state, summ["sales_total"]))
+    if summ["pending"]:
+        newest = pending_orders(state, branch_id)
+        st.error("🔔 %d NEW online order(s) pending! Newest: %s — "
+                 "open 📋 Orders tab." % (
+                     summ["pending"],
+                     ", ".join(o["id"] for o in newest[:5])))
     st.caption("Collected %s · Pending amount %s · Products %d · "
                "Today slot orders %d" % (
                    money(state, summ["collected"]),
@@ -2241,37 +3032,48 @@ def admin_page(state):
     if summ["notify_pending"]:
         st.info("🔔 %d notify-me request(s) waiting — see Stock tab."
                 % summ["notify_pending"])
-    low = low_stock_products(state)
+    low = low_stock_products(
+        state, branch_id=None if branch_id == "All" else branch_id)
     if low:
         st.warning("⚠️ Low stock: " + ", ".join(
-            "%s (%s)" % (p["name"], _qty_text(p["stock"]))
+            "%s (%s)" % (p["name"], _qty_text(product_branch_stock(
+                p, None if branch_id == "All" else branch_id)))
             for p in low[:10]))
     near = near_expiry_products(state)
     if near:
         st.warning("⏳ Near expiry / expired: " + ", ".join(
             "%s (%s)" % (p["name"], p.get("expiry_date", ""))
             for p in near[:10]))
-    tab = st.radio("Admin section",
-                   ["🧾 Billing", "📋 Orders", "🧺 Products",
-                    "📦 Stock", "🗃️ Inventory", "📊 Reports",
-                    "⚙️ Settings"],
-                   horizontal=True, label_visibility="collapsed")
-    if tab == "🧾 Billing":
-        admin_billing(state)
-    elif tab == "📋 Orders":
-        admin_orders(state)
-    elif tab == "🧺 Products":
-        admin_products(state)
-    elif tab == "📦 Stock":
-        admin_stock(state)
-    elif tab == "🗃️ Inventory":
-        admin_inventory(state)
-    elif tab == "📊 Reports":
-        admin_reports(state)
+    icons = {"Billing": "🧾 Billing", "Orders": "📋 Orders",
+             "Products": "🧺 Products", "Stock": "📦 Stock",
+             "Inventory": "🗃️ Inventory", "Reports": "📊 Reports",
+             "Settings": "⚙️ Settings"}
+    sections = allowed_sections(user)
+    if not sections:
+        st.warning("No section permission. Ask main admin.")
     else:
-        admin_settings(state)
+        tab = st.radio("Admin section",
+                       [icons[x] for x in sections],
+                       horizontal=True,
+                       label_visibility="collapsed")
+        section = [k for k, v in icons.items() if v == tab][0]
+        if section == "Billing":
+            admin_billing(state, branch_id, user)
+        elif section == "Orders":
+            admin_orders(state, branch_id, user)
+        elif section == "Products":
+            admin_products(state, branch_id, user)
+        elif section == "Stock":
+            admin_stock(state, branch_id, user)
+        elif section == "Inventory":
+            admin_inventory(state, branch_id, user)
+        elif section == "Reports":
+            admin_reports(state, branch_id, user)
+        else:
+            admin_settings(state, branch_id, user)
     if st.button("Logout"):
         st.session_state.admin = False
+        st.session_state.pop("admin_user", None)
         st.session_state.page = "shop"
         st.rerun()
 
@@ -2286,6 +3088,11 @@ def main():
     if params.get("admin") == "1" and page == "shop" \
             and not st.session_state.get("admin"):
         page = "admin"
+    if params.get("branch"):
+        bid = resolve_branch_id(state, params.get("branch"))
+        if st.session_state.get("branch_id") != bid:
+            st.session_state.branch_id = bid
+            st.session_state.cart = {}
     nav = st.columns(4)
     for col, label, target in (
             (nav[0], "🛒 Shop", "shop"), (nav[1], "🧺 Cart", "cart"),
