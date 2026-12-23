@@ -2440,6 +2440,66 @@ html, body, .stApp {overflow-x: hidden;}
   .st-key-offer_row [data-testid="stColumn"] {min-width:48%;}
   .hero h2 {font-size:1.55rem;}
 }
+
+/* --- URGENT fix: readable text + one-row bottom nav on mobile --- */
+.block-container {padding-bottom: 190px !important;}
+.stApp, .stApp p, .stApp li, .stApp span, .stApp label,
+[data-testid="stMarkdownContainer"] p,
+[data-testid="stWidgetLabel"] p,
+[data-testid="stCaptionContainer"] p,
+[data-testid="stText"] {color: var(--ink) !important;}
+.stApp h1, .stApp h2, .stApp h3, .stApp h4, .stApp h5, .stApp h6 {
+  color: var(--teal) !important;}
+[data-testid="stCaptionContainer"] p {color:#475569 !important;}
+div[data-testid="stTextInput"] input,
+div[data-testid="stNumberInput"] input,
+div[data-testid="stTextArea"] textarea,
+div[data-testid="stSelectbox"] div,
+div[data-testid="stDateInput"] input {
+  color: var(--ink) !important; background:#fff !important;
+  -webkit-text-fill-color: var(--ink) !important;}
+div[data-testid="stTextInput"] input::placeholder,
+div[data-testid="stTextArea"] textarea::placeholder {
+  color:#64748b !important; opacity:1 !important;
+  -webkit-text-fill-color:#64748b !important;}
+div[data-testid="stAlert"] {background:#e0f2fe !important;}
+div[data-testid="stAlert"] p {color:#07332f !important;}
+div[data-testid="stTabs"] button p {color:var(--ink) !important;}
+details summary, details summary p {color:var(--ink) !important;}
+div[data-testid="stRadio"] label p,
+div[data-testid="stCheckbox"] label p {color:var(--ink) !important;}
+/* keep white text only on dark/coloured surfaces */
+.hero, .hero h2, .hero p, .hero .pill, .cartbar-text,
+[class*="st-key-folder_"] button, [class*="st-key-folder_"] button p,
+[class*="st-key-banner_"] button, [class*="st-key-banner_"] button p,
+div.stButton > button[kind="primary"],
+div.stButton > button[kind="primary"] p,
+.st-key-cart_bar button, .st-key-cart_bar button p,
+.offer {color:#fff !important;}
+.pop, .pop p {color:#713f12 !important;}
+/* bottom nav: ONE horizontal row, never stacked */
+.st-key-bottom_nav {height: calc(64px + env(safe-area-inset-bottom));
+  padding: 6px 6px calc(6px + env(safe-area-inset-bottom)) !important;
+  box-sizing: border-box;}
+.st-key-bottom_nav [data-testid="stHorizontalBlock"] {
+  display:flex !important; flex-direction:row !important;
+  flex-wrap:nowrap !important; gap:4px !important; width:100%;}
+.st-key-bottom_nav [data-testid="stColumn"] {
+  flex:1 1 0 !important; min-width:0 !important; width:20% !important;}
+.st-key-bottom_nav div.stButton {width:100%;}
+.st-key-bottom_nav button {
+  width:100% !important; min-height:52px !important; height:52px !important;
+  padding:2px 1px !important; font-size:.72rem !important;
+  line-height:1.15 !important; white-space:normal !important;
+  border-radius:14px !important;}
+.st-key-bottom_nav button p {font-size:.72rem !important;
+  line-height:1.15 !important; color:var(--ink) !important;}
+.st-key-bottom_nav button[kind="primary"] p {color:#fff !important;}
+.st-key-cart_bar {bottom: 74px !important;}
+@media (max-width:640px) {
+  .st-key-bottom_nav button, .st-key-bottom_nav button p {
+    font-size:.68rem !important;}
+}
 </style>
 """
 
@@ -4627,7 +4687,7 @@ def main():
                 (nav[0], "📁 Folders", "shop"),
                 (nav[1], "🧺 Cart (%d)" % cart_count
                  if cart_count else "🧺 Cart", "cart"),
-                (nav[2], "🔎 My order", "myorder"),
+                (nav[2], "🔎 Order", "myorder"),
                 (nav[3], "👤 Account", "account"),
                 (nav[4], "🔐 Admin", "admin")):
             if col.button(
