@@ -275,6 +275,103 @@ def stock_value_report(state):
             "low_count": len(low_stock_products(state))}
 
 
+
+def inventory_dashboard(state, today=None):
+    """Inventory aggregates for Admin -> Inventory dashboard."""
+    today = today or date.today()
+    today_s = today.isoformat()
+    products = [x for x in state["products"] if not x.get("hidden")]
+    rep = stock_value_report(state)
+    units = round(sum(float(x.get("stock") or 0) for x in products), 2)
+    # category-wise
+    cats = {}
+    for x in products:
+        cat = normalize_category(x.get("category"))
+        stock = float(x.get("stock") or 0)
+        c = cats.setdefault(cat, {"category": cat, "products": 0,
+                                  "units": 0.0, "value_cost": 0.0,
+                                  "value_sale": 0.0})
+        c["products"] += 1
+        c["units"] = round(c["units"] + stock, 2)
+        c["value_cost"] = round(c["value_cost"] + stock * float(
+            x.get("cost_price") or 0), 2)
+        c["value_sale"] = round(c["value_sale"] + stock *
+                                effective_price(x), 2)
+    by_category = [cats[c] for c in CATEGORIES if c in cats]
+    # sold qty per product (orders + bills, cancelled/void excluded)
+    sold = {}
+    for doc in list(state.get("orders", [])) + list(
+            state.get("bills", [])):
+        if doc.get("status") in ("Cancelled", "Void"):
+            continue
+        for line in doc.get("items", []):
+            pid = line.get("product_id") or line.get("name")
+            sold[pid] = sold.get(pid, 0.0) + float(line.get("qty") or 0)
+    rows = []
+    for x in products:
+        stock = float(x.get("stock") or 0)
+        rows.append({"product_id": x["id"], "name": x["name"],
+                     "category": normalize_category(x.get("category")),
+                     "stock": stock, "unit": x["unit"],
+                     "cost_price": float(x.get("cost_price") or 0),
+                     "sale_price": effective_price(x),
+                     "value_cost": round(stock * float(
+                         x.get("cost_price") or 0), 2),
+                     "value_sale": round(stock * effective_price(x), 2),
+                     "sold_qty": sold.get(x["id"], sold.get(x["name"], 0.0)),
+                     "out": is_out_of_stock(x),
+                     "expiry_date": x.get("expiry_date", ""),
+                     "supplier": x.get("supplier", "")})
+    low = [x for x in low_stock_products(state)
+           if not is_out_of_stock(x)]
+    near = near_expiry_products(state, days=30, today=today)
+    # today's stock in/out from ledger
+    in_today = out_today = 0.0
+    for e in state.get("stock_ledger", []):
+        if str(e.get("created_at", ""))[:10] == today_s:
+            q = float(e.get("qty_change") or 0)
+            if q > 0:
+                in_today += q
+            else:
+                out_today += -q
+    dead = sorted([r for r in rows if r["sold_qty"] == 0
+                   and r["stock"] > 0],
+                  key=lambda r: -r["value_sale"])[:10]
+    return {
+        "total_products": len(products), "total_units": units,
+        "value_cost": round(sum(r["value_cost"] for r in rows), 2),
+        "value_sale": round(sum(r["value_sale"] for r in rows), 2),
+        "low_count": len(low), "out_count": rep["out_count"],
+        "near_expiry_count": len(near),
+        "stock_in_today": round(in_today, 2),
+        "stock_out_today": round(out_today, 2),
+        "by_category": by_category, "rows": rows,
+        "low_stock": low, "out_of_stock": out_of_stock_products(state),
+        "near_expiry": near,
+        "top_value": sorted(rows, key=lambda r: -r["value_sale"])[:10],
+        "dead_stock": dead,
+        "recent_movements": stock_history(state)[:15],
+    }
+
+
+def inventory_csv(state):
+    """Inventory download: one row per product (Excel-ready CSV)."""
+    import csv as _csv
+    import io as _io
+    buf = _io.StringIO()
+    w = _csv.writer(buf)
+    w.writerow(["Product", "Category", "Stock", "Unit", "Status",
+                "Cost price", "Sale price", "Value (cost)",
+                "Value (sale)", "Sold qty", "Expiry date", "Supplier"])
+    for r in inventory_dashboard(state)["rows"]:
+        w.writerow([r["name"], r["category"], r["stock"], r["unit"],
+                    "Out of stock" if r["out"] else "In stock",
+                    r["cost_price"], r["sale_price"], r["value_cost"],
+                    r["value_sale"], r["sold_qty"], r["expiry_date"],
+                    r["supplier"]])
+    return buf.getvalue()
+
+
 def add_notify_request(state, product_id, name, phone):
     """Customer 'Notify me' for an out-of-stock product."""
     p = find_product(state, product_id)
@@ -1864,6 +1961,116 @@ def admin_stock(state):
         st.info("No stock history yet.")
 
 
+
+def admin_inventory(state):
+    st.subheader("🗃️ Inventory dashboard")
+    inv = inventory_dashboard(state)
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Total products", inv["total_products"])
+    c2.metric("Total stock units", _qty_text(inv["total_units"]))
+    c3.metric("Stock value (cost)", money(state, inv["value_cost"]))
+    c4.metric("Stock value (sale)", money(state, inv["value_sale"]))
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("⚠️ Low stock", inv["low_count"])
+    c2.metric("❌ Out of stock", inv["out_count"])
+    c3.metric("⏳ Near expiry (30 days)", inv["near_expiry_count"])
+    c4.metric("Today stock in / out", "%s / %s" % (
+        _qty_text(inv["stock_in_today"]),
+        _qty_text(inv["stock_out_today"])))
+    st.download_button("⬇️ Download inventory CSV",
+                       inventory_csv(state),
+                       file_name="inventory.csv", mime="text/csv")
+    st.markdown("**Category-wise stock**")
+    if inv["by_category"]:
+        st.table([{"Category": "%s %s" % (
+                        CATEGORY_ICONS.get(c["category"], "🛒"),
+                        c["category"]),
+                   "Products": c["products"],
+                   "Units": _qty_text(c["units"]),
+                   "Cost value": money(state, c["value_cost"]),
+                   "Sale value": money(state, c["value_sale"])}
+                  for c in inv["by_category"]])
+    else:
+        st.info("No products yet.")
+
+    def _plist(title, items, extra=None):
+        st.markdown("**%s (%d)**" % (title, len(items)))
+        if not items:
+            st.caption("None.")
+            return
+        for x in items:
+            c1, c2 = st.columns([3, 1])
+            note = (" · " + extra(x)) if extra else ""
+            c1.write("%s — stock %s %s%s" % (
+                x["name"], _qty_text(x.get("stock") or 0),
+                x["unit"], note))
+            if x.get("manual_out"):
+                if c2.button("✅ Mark in", key="inv_in_" + x["id"]):
+                    set_manual_out(state, x["id"], False)
+                    _save(state)
+                    st.rerun()
+            elif c2.button("❌ Mark out", key="inv_out_" + x["id"]):
+                set_manual_out(state, x["id"], True)
+                _save(state)
+                st.rerun()
+
+    _plist("⚠️ Low stock", inv["low_stock"])
+    _plist("❌ Out of stock", inv["out_of_stock"])
+    _plist("⏳ Near expiry / expired (30 days)", inv["near_expiry"],
+           extra=lambda x: "expiry " + str(x.get("expiry_date", "")))
+    st.markdown("**💰 Top stock value products**")
+    if inv["top_value"]:
+        st.table([{"Product": r["name"], "Category": r["category"],
+                   "Stock": "%s %s" % (_qty_text(r["stock"]), r["unit"]),
+                   "Sale value": money(state, r["value_sale"]),
+                   "Cost value": money(state, r["value_cost"])}
+                  for r in inv["top_value"]])
+    st.markdown("**🐌 Slow / dead stock (no sale yet)**")
+    if inv["dead_stock"]:
+        st.table([{"Product": r["name"], "Category": r["category"],
+                   "Stock": "%s %s" % (_qty_text(r["stock"]), r["unit"]),
+                   "Sale value": money(state, r["value_sale"])}
+                  for r in inv["dead_stock"]])
+    else:
+        st.caption("None — every stocked product has sold.")
+    st.markdown("**🕘 Recent stock movements**")
+    if inv["recent_movements"]:
+        st.table([{"Date": str(r["created_at"])[:16].replace("T", " "),
+                   "Product": r["product_name"], "Type": r["kind"],
+                   "Qty": "%+g" % r["qty_change"],
+                   "Stock after": _qty_text(r["stock_after"]),
+                   "Ref": r.get("ref", "")}
+                  for r in inv["recent_movements"]])
+    else:
+        st.caption("No stock movements yet.")
+    names = {x["id"]: "%s (stock %s %s)" % (
+        x["name"], _qty_text(x.get("stock") or 0), x["unit"])
+        for x in state["products"]}
+    if names:
+        with st.expander("➕ Quick add stock"):
+            with st.form("inv_add_stock"):
+                pid = st.selectbox("Product", list(names),
+                                   format_func=lambda i: names[i],
+                                   key="inv_pid")
+                c1, c2 = st.columns(2)
+                qty = c1.number_input("Quantity in", min_value=0.0,
+                                      step=1.0, key="inv_qty")
+                cost = c2.number_input("Cost price per unit",
+                                       min_value=0.0, step=0.5,
+                                       key="inv_cost")
+                supplier = st.text_input("Supplier name",
+                                         key="inv_supplier")
+                if st.form_submit_button("Add stock", type="primary"):
+                    try:
+                        add_stock_purchase(state, pid, qty, supplier,
+                                           cost)
+                        _save(state)
+                        st.success("Stock added.")
+                        st.rerun()
+                    except ValueError as exc:
+                        st.error(str(exc))
+
+
 def admin_settings(state):
     st.subheader("⚙️ Settings")
     s = state["settings"]
@@ -2046,7 +2253,8 @@ def admin_page(state):
             for p in near[:10]))
     tab = st.radio("Admin section",
                    ["🧾 Billing", "📋 Orders", "🧺 Products",
-                    "📦 Stock", "📊 Reports", "⚙️ Settings"],
+                    "📦 Stock", "🗃️ Inventory", "📊 Reports",
+                    "⚙️ Settings"],
                    horizontal=True, label_visibility="collapsed")
     if tab == "🧾 Billing":
         admin_billing(state)
@@ -2056,6 +2264,8 @@ def admin_page(state):
         admin_products(state)
     elif tab == "📦 Stock":
         admin_stock(state)
+    elif tab == "🗃️ Inventory":
+        admin_inventory(state)
     elif tab == "📊 Reports":
         admin_reports(state)
     else:
