@@ -1789,6 +1789,60 @@ div[data-testid="stRadio"] label {background:#f0fdfa;
   .prod-photo, .prod-emoji {height: 108px;}
   .prod-emoji {font-size: 2.4rem;}
 }
+
+/* --- Smart v3: delivery-app polish --- */
+html, body, .stApp {overflow-x: hidden;}
+@keyframes fadeUp {from {opacity:0; transform:translateY(14px);}
+  to {opacity:1; transform:none;}}
+.hero, .card, div[data-testid="stVerticalBlockBorderWrapper"],
+[class*="st-key-folder_"] button {animation: fadeUp .45s ease both;}
+.hero h2 {font-size: 1.95rem; font-weight: 950; letter-spacing:-.02em;}
+.section-head {display:flex; align-items:center; justify-content:space-between;
+  margin: 18px 2px 8px;}
+.section-title {font-size:1.35rem; font-weight:950; color:var(--teal);
+  letter-spacing:-.01em;}
+.st-key-banner_row [data-testid="stHorizontalBlock"],
+.st-key-chip_row [data-testid="stHorizontalBlock"],
+.st-key-pop_row [data-testid="stHorizontalBlock"],
+.st-key-offer_row [data-testid="stHorizontalBlock"] {
+  flex-wrap: nowrap !important; overflow-x: auto; overflow-y: hidden;
+  padding: 4px 2px 12px; scrollbar-width: none;
+  scroll-snap-type: x mandatory; -webkit-overflow-scrolling: touch;}
+.st-key-banner_row [data-testid="stHorizontalBlock"]::-webkit-scrollbar,
+.st-key-chip_row [data-testid="stHorizontalBlock"]::-webkit-scrollbar,
+.st-key-pop_row [data-testid="stHorizontalBlock"]::-webkit-scrollbar,
+.st-key-offer_row [data-testid="stHorizontalBlock"]::-webkit-scrollbar {display:none;}
+.st-key-banner_row [data-testid="stColumn"] {min-width: 78%; scroll-snap-align:start;}
+.st-key-chip_row [data-testid="stColumn"] {min-width: max-content;}
+.st-key-pop_row [data-testid="stColumn"],
+.st-key-offer_row [data-testid="stColumn"] {min-width: 46%; scroll-snap-align:start;}
+[class*="st-key-banner_"] button {height:104px; border-radius:26px; border:none;
+  color:#fff; white-space:pre-line; line-height:1.4; text-align:left;
+  font-size:1.05rem; text-shadow:0 2px 8px rgba(0,0,0,.4);
+  box-shadow:0 14px 30px rgba(7,51,47,.3);}
+[class*="st-key-banner_"] button p {white-space:pre-line; font-weight:950;}
+.st-key-banner_0 button {background:linear-gradient(120deg,#04211d,#0f766e 55%,#ff7a1a);}
+.st-key-banner_1 button {background:linear-gradient(120deg,#7c2d12,#ea580c 55%,#facc15);}
+.st-key-banner_2 button {background:linear-gradient(120deg,#052e16,#15803d 55%,#4ade80);}
+[class*="st-key-chip_"] button {min-height:42px; padding:4px 16px;
+  background:rgba(255,255,255,.85); backdrop-filter:blur(8px);
+  border:1px solid #99f6e4; font-size:.92rem; white-space:nowrap;}
+.mini-photo {width:100%; height:96px; object-fit:cover; border-radius:18px;
+  display:block; margin-bottom:6px;}
+.mini-name {font-weight:900; font-size:.95rem; min-height:2.2em; color:var(--ink);}
+.st-key-bottom_nav button[kind="primary"] {position:relative;}
+.st-key-bottom_nav button[kind="primary"]::after {content:""; position:absolute;
+  left:50%; bottom:5px; width:6px; height:6px; border-radius:50%;
+  background:#fff; transform:translateX(-50%);}
+.st-key-cart_bar {border-radius:999px; padding:8px 10px 8px 18px;
+  backdrop-filter:blur(14px);}
+.st-key-cart_bar button {border-radius:999px;}
+@media (max-width:640px) {
+  .st-key-banner_row [data-testid="stColumn"] {min-width:82%;}
+  .st-key-pop_row [data-testid="stColumn"],
+  .st-key-offer_row [data-testid="stColumn"] {min-width:48%;}
+  .hero h2 {font-size:1.55rem;}
+}
 </style>
 """
 
@@ -2005,13 +2059,101 @@ def _product_grid(state, products, branch_id, cart, wishlist):
                 _product_card(state, p, branch_id, cart, wishlist)
 
 
+
+def _mini_card(state, p, branch_id, cart, key_prefix):
+    in_stock = not is_out_of_stock(p, branch_id)
+    price = effective_price(p)
+    with st.container(border=True):
+        photo = product_photo(p)
+        if photo:
+            st.markdown(
+                '<img class="mini-photo" src="%s" alt="%s" '
+                'loading="lazy">' % (
+                    _html.escape(photo, quote=True),
+                    _html.escape(p["name"], quote=True)),
+                unsafe_allow_html=True)
+        badges = []
+        if p.get("featured"):
+            badges.append('<span class="pop">⭐ Popular</span>')
+        if price < float(p["price"]):
+            pct = round(100 * (1 - price / float(p["price"])))
+            badges.append('<span class="offer">-%d%% OFF</span>' % pct)
+        if badges:
+            st.markdown(" ".join(badges), unsafe_allow_html=True)
+        st.markdown('<div class="mini-name">%s</div>'
+                    % _html.escape(p["name"]), unsafe_allow_html=True)
+        st.markdown(
+            '<span class="price-pill"><span class="price">%s</span>'
+            ' / %s</span>' % (money(state, price), p["unit"]),
+            unsafe_allow_html=True)
+        qty = cart.get(p["id"], 0)
+        label = "➕ Add" if qty == 0 else "➕ %s in cart" % _qty_text(qty)
+        if st.button(label, key=key_prefix + p["id"],
+                     disabled=not in_stock
+                     or qty >= product_branch_stock(p, branch_id),
+                     use_container_width=True, type="primary"):
+            cart[p["id"]] = qty + 1
+            st.rerun()
+        if not in_stock:
+            st.markdown('<span class="out">❌ Out of stock</span>',
+                        unsafe_allow_html=True)
+
+
+def _home_sections(state, branch_id, cart, wishlist):
+    """Smart home: banners, category chips, popular + offers rows."""
+    free_above = float(state["settings"].get(
+        "free_delivery_above") or 0)
+    banners = [
+        ("🚚 FREE delivery\n%s" % (
+            "on orders above " + money(state, free_above)
+            if free_above else "fast delivery to your door"),
+         "Popular"),
+        ("🏷️ Offers today\nSave more, shop smart", "Offers"),
+        ("🥦 Fresh vegetables\nDaily fresh, best price",
+         "Vegetables"),
+    ]
+    with st.container(key="banner_row"):
+        cols = st.columns(len(banners))
+        for i, (col, (text, folder)) in enumerate(
+                zip(cols, banners)):
+            col.button(text, key="banner_%d" % i,
+                       use_container_width=True,
+                       on_click=_open_folder, args=(folder,))
+    with st.container(key="chip_row"):
+        chips = SPECIAL_FOLDERS + [
+            (c, CATEGORY_ICONS.get(c, "📁"), c) for c in CATEGORIES]
+        cols = st.columns(len(chips))
+        for i, (col, (key, icon, label)) in enumerate(
+                zip(cols, chips)):
+            col.button("%s %s" % (icon, label), key="chip_%d" % i,
+                       on_click=_open_folder, args=(key,))
+    for title, folder, row_key, prefix in (
+            ("⭐ Popular items", "Popular", "pop_row", "pop_plus_"),
+            ("🏷️ Offers for you", "Offers", "offer_row",
+             "offer_plus_")):
+        items = _folder_products(state, folder, wishlist)[:10]
+        if not items:
+            continue
+        c1, c2 = st.columns([3, 1])
+        c1.markdown('<div class="section-title">%s</div>' % title,
+                    unsafe_allow_html=True)
+        c2.button("See all ➜", key="seeall_" + folder,
+                  on_click=_open_folder, args=(folder,))
+        with st.container(key=row_key):
+            cols = st.columns(len(items))
+            for col, p in zip(cols, items):
+                with col:
+                    _mini_card(state, p, branch_id, cart, prefix)
+
+
 def shop_page(state):
     s = state["settings"]
     branches = branch_list(state, active_only=True)
     branch_id = _shop_branch_id(state)
     branch = find_branch(state, branch_id) or {}
     phone = branch.get("phone") or s.get("shop_phone", "")
-    pills = ["🏪 %s" % _html.escape(branch.get("name", "Main Branch")),
+    pills = ["📍 Deliver to: %s" % _html.escape(branch.get("address") or branch.get("name", "Main Branch")),
+             "🏪 %s" % _html.escape(branch.get("name", "Main Branch")),
              "🕗 Open %s-%s" % (
                  branch_setting(state, branch_id, "open_time")
                  or "08:00",
@@ -2083,7 +2225,8 @@ def shop_page(state):
                               key=lambda p: order.get(p["id"], 9999))
         _product_grid(state, products, branch_id, cart, wishlist)
     else:
-        st.markdown('<div class="folder-title">📁 Shop by folder'
+        _home_sections(state, branch_id, cart, wishlist)
+        st.markdown('<div class="section-title">📁 Shop by folder'
                     '</div>', unsafe_allow_html=True)
         folders = [(key, icon, label,
                     _folder_products(state, key, wishlist))
