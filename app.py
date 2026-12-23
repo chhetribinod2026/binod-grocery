@@ -137,8 +137,224 @@ UNITS = ["kg", "piece", "litre", "pack", "dozen", "box"]
 ORDER_STATUSES = ["Pending", "Confirmed", "Packed",
                   "Out for delivery", "Delivered", "Cancelled"]
 DEFAULT_BRANCH_ID = "BR-001"
-ADMIN_PERMISSIONS = ["Billing", "Orders", "Products", "Stock",
+ADMIN_PERMISSIONS = ["Billing", "Orders", "Products", "Barcode",
+                     "Offers", "Customers",
+                     "Stock",
                      "Inventory", "Reports", "Settings"]
+
+
+
+# -------------------------------------------------------------- barcode
+def ean13_check_digit(digits12):
+    """EAN-13 check digit for the first 12 digits."""
+    d = [int(x) for x in str(digits12)[:12]]
+    total = sum(d[0::2]) + 3 * sum(d[1::2])
+    return str((10 - total % 10) % 10)
+
+
+def make_ean13(digits12):
+    base = re.sub(r"\D", "", str(digits12))[:12].rjust(12, "0")
+    return base + ean13_check_digit(base)
+
+
+def normalize_barcode(code):
+    return re.sub(r"[\s\-]", "", str(code or "")).strip().upper()
+
+
+def generate_barcode(state):
+    """Next free internal EAN-13 (200... = in-store code)."""
+    used = {normalize_barcode(x.get("barcode"))
+            for x in state.get("products", [])}
+    counters = state.setdefault("counters", {})
+    n = int(counters.get("barcode") or 1)
+    while True:
+        code = make_ean13("200%09d" % n)
+        n += 1
+        if code not in used:
+            counters["barcode"] = n
+            return code
+
+
+def find_product_by_barcode(state, code):
+    code = normalize_barcode(code)
+    if not code:
+        return None
+    for prod in state.get("products", []):
+        if normalize_barcode(prod.get("barcode")) == code:
+            return prod
+    return None
+
+
+def ensure_barcodes(state):
+    """Give every product a unique barcode (migration, saved shop)."""
+    seen = set()
+    for prod in state.get("products", []):
+        code = normalize_barcode(prod.get("barcode"))
+        if not code or code in seen:
+            code = generate_barcode(state)
+            prod["barcode"] = code
+        else:
+            prod["barcode"] = code
+        seen.add(code)
+    return state
+
+
+def scan_to_cart(state, cart, code, branch_id=""):
+    """Scanner/typed barcode -> add 1 to cart. Returns product."""
+    prod = find_product_by_barcode(state, code)
+    if not prod:
+        raise ValueError("Barcode not found: %s" % normalize_barcode(code))
+    if prod.get("hidden"):
+        raise ValueError("%s is hidden from the shop." % prod["name"])
+    branch_id = resolve_branch_id(state, branch_id)
+    if is_out_of_stock(prod, branch_id):
+        raise ValueError("%s is out of stock." % prod["name"])
+    qty = float(cart.get(prod["id"], 0)) + 1
+    if qty > product_branch_stock(prod, branch_id):
+        raise ValueError("Only %s %s of %s in stock." % (
+            _qty_text(product_branch_stock(prod, branch_id)),
+            prod["unit"], prod["name"]))
+    cart[prod["id"]] = qty
+    return prod
+
+
+_EAN_L = ["0001101", "0011001", "0010011", "0111101", "0100011",
+          "0110001", "0101111", "0111011", "0110111", "0001011"]
+_EAN_G = ["0100111", "0110011", "0011011", "0100001", "0011101",
+          "0111001", "0000101", "0010001", "0001001", "0010111"]
+_EAN_R = ["1110010", "1100110", "1101100", "1000010", "1011100",
+          "1001110", "1010000", "1000100", "1001000", "1110100"]
+_EAN_PARITY = ["LLLLLL", "LLGLGG", "LLGGLG", "LLGGGL", "LGLLGG",
+               "LGGLLG", "LGGGLL", "LGLGLG", "LGLGGL", "LGGLGL"]
+_CODE39 = {
+    "0": "nnnwwnwnn", "1": "wnnwnnnnw", "2": "nnwwnnnnw",
+    "3": "wnwwnnnnn", "4": "nnnwwnnnw", "5": "wnnwwnnnn",
+    "6": "nnwwwnnnn", "7": "nnnwnnwnw", "8": "wnnwnnwnn",
+    "9": "nnwwnnwnn", "A": "wnnnnwnnw", "B": "nnwnnwnnw",
+    "C": "wnwnnwnnn", "D": "nnnnwwnnw", "E": "wnnnwwnnn",
+    "F": "nnwnwwnnn", "G": "nnnnnwwnw", "H": "wnnnnwwnn",
+    "I": "nnwnnwwnn", "J": "nnnnwwwnn", "K": "wnnnnnnww",
+    "L": "nnwnnnnww", "M": "wnwnnnnwn", "N": "nnnnwnnww",
+    "O": "wnnnwnnwn", "P": "nnwnwnnwn", "Q": "nnnnnnwww",
+    "R": "wnnnnnwwn", "S": "nnwnnnwwn", "T": "nnnnwnwwn",
+    "U": "wwnnnnnnw", "V": "nwwnnnnnw", "W": "wwwnnnnnn",
+    "X": "nwnnwnnnw", "Y": "wwnnwnnnn", "Z": "nwwnwnnnn",
+    "-": "nwnnnnwnw", ".": "wwnnnnwnn", " ": "nwwnnnwnn",
+    "$": "nwnwnwnnn", "/": "nwnwnnnwn", "+": "nwnnnwnwn",
+    "%": "nnnwnwnwn", "*": "nwnnwnwnn"}
+
+
+def _ean13_bits(code):
+    d = [int(x) for x in code]
+    bits = "101"
+    for i, ch in enumerate(_EAN_PARITY[d[0]]):
+        bits += (_EAN_L if ch == "L" else _EAN_G)[d[1 + i]]
+    bits += "01010"
+    for i in range(6):
+        bits += _EAN_R[d[7 + i]]
+    return bits + "101"
+
+
+def barcode_svg(code, width=220, height=64):
+    """Barcode graphic as inline SVG. EAN-13 for 13 digits,
+    Code 39 for other codes. Pure Python, no extra library."""
+    code = normalize_barcode(code) or "0"
+    rects, x = [], 0.0
+    if len(code) == 13 and code.isdigit():
+        bits = _ean13_bits(code)
+        unit = width / float(len(bits))
+        for bit in bits:
+            if bit == "1":
+                rects.append(
+                    '<rect x="%.2f" y="0" width="%.2f" height="%d"/>'
+                    % (x, unit, height))
+            x += unit
+    else:
+        text = "*" + "".join(c if c in _CODE39 else "-"
+                             for c in code) + "*"
+        units = sum(3 if w == "w" else 1
+                    for ch in text for w in _CODE39[ch]) + len(text)
+        unit = width / float(units)
+        for ch in text:
+            for i, w in enumerate(_CODE39[ch]):
+                wdt = (3 if w == "w" else 1) * unit
+                if i % 2 == 0:  # bar, space, bar, ...
+                    rects.append(
+                        '<rect x="%.2f" y="0" width="%.2f" '
+                        'height="%d"/>' % (x, wdt, height))
+                x += wdt
+            x += unit
+    return ('<svg xmlns="http://www.w3.org/2000/svg" width="%d" '
+            'height="%d" viewBox="0 0 %d %d" fill="#000">%s</svg>'
+            % (width, height, width, height, "".join(rects)))
+
+
+def barcode_labels_html(state, products, size="small", copies=1):
+    """Printable barcode tag sheet; opening it opens print dialog.
+    size: small shelf tag (50x30mm) or medium (70x40mm)."""
+    ensure_barcodes(state)
+    shop = _html.escape(state["settings"].get("shop_name")
+                         or "Supermarket")
+    w_mm, h_mm = (70, 40) if size == "medium" else (50, 30)
+    price_px = 26 if size == "medium" else 20
+    tags = []
+    for prod in products:
+        for _ in range(max(1, int(copies or 1))):
+            tags.append(
+                '<div class="tag"><div class="shop">%s</div>'
+                '<div class="name">%s</div>'
+                '<div class="price">%s<span> / %s</span></div>'
+                '%s<div class="code">%s</div></div>' % (
+                    shop, _html.escape(prod["name"]),
+                    _html.escape(money(state,
+                                       effective_price(prod, state))),
+                    _html.escape(prod.get("unit", "")),
+                    barcode_svg(prod["barcode"],
+                                width=190 if size == "medium"
+                                else 150,
+                                height=52 if size == "medium"
+                                else 40),
+                    _html.escape(prod["barcode"])))
+    return ("<!DOCTYPE html><html><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width,"
+            "initial-scale=1'><title>Barcode tags</title><style>"
+            "@page{margin:8mm}body{font-family:Arial,sans-serif;"
+            "margin:0}.sheet{display:flex;flex-wrap:wrap;gap:3mm}"
+            ".tag{width:%dmm;height:%dmm;border:1px dashed #999;"
+            "border-radius:3mm;padding:2mm;box-sizing:border-box;"
+            "text-align:center;overflow:hidden;page-break-inside:"
+            "avoid}.shop{font-size:9px;color:#555}.name{font-size:"
+            "13px;font-weight:700;white-space:nowrap;overflow:"
+            "hidden;text-overflow:ellipsis}.price{font-size:%dpx;"
+            "font-weight:900;color:#07332f}.price span{font-size:"
+            "11px;font-weight:600}.code{font-size:11px;letter-"
+            "spacing:2px}</style></head><body><div class='sheet'>"
+            "%s</div><script>window.onload=function(){"
+            "window.print();};</script></body></html>"
+            % (w_mm, h_mm, price_px, "".join(tags)))
+
+
+def decode_barcode_image(image_bytes):
+    """Best-effort camera barcode decode. Returns code or ''.
+    Uses OpenCV only if it happens to be installed; the scan box
+    (USB/Bluetooth scanner or typing) always works."""
+    try:
+        import cv2
+        import numpy as np
+        img = cv2.imdecode(np.frombuffer(image_bytes, np.uint8),
+                           cv2.IMREAD_GRAYSCALE)
+        if img is None:
+            return ""
+        detector = cv2.barcode.BarcodeDetector()
+        ok, decoded, _types, _pts = detector.detectAndDecode(img)
+        if ok and decoded:
+            vals = decoded if isinstance(decoded, (list, tuple))                 else [decoded]
+            for val in vals:
+                if val:
+                    return normalize_barcode(val)
+    except Exception:
+        pass
+    return ""
 
 
 # ---------------------------------------------------------------- state
@@ -171,6 +387,7 @@ def starter_products():
                  "Tomato", "Banana", "Milk 1L", "Eggs (12 pcs)",
                  "Chicken"), "expiry_date": "", "supplier": "",
              "manual_out": False, "cost_price": 0.0,
+             "barcode": make_ean13("200%09d" % (i + 1)),
              "branch_stock": {DEFAULT_BRANCH_ID: float(s)}}
             for i, (n, c, p, u, s) in enumerate(rows)]
 
@@ -194,9 +411,16 @@ def empty_state():
             "bank_name": "",
             "bank_account": "",
             "bank_iban": "",
+            "payment_qr_url": "",
+            "payment_link": "",
+            "points_per_amount": 1.0,
+            "redeem_points": 100.0,
+            "redeem_amount": 5.0,
+            "redeem_max_percent": 20.0,
         },
         "counters": {"order": 1001, "product": 100, "bill": 1001,
-                     "branch": 2, "sub_admin": 1},
+                     "branch": 2, "sub_admin": 1, "barcode": 1,
+                     "customer": 1, "offer": 1},
         "branches": [{"id": DEFAULT_BRANCH_ID, "name": "Main Branch",
                       "address": "", "phone": "", "open_time": "",
                       "close_time": "", "delivery_charge": None,
@@ -209,6 +433,9 @@ def empty_state():
         "stock_ledger": [],
         "notify_requests": [],
         "coupons": [],
+        "offer_campaigns": [],
+        "customers": [],
+        "points_ledger": [],
     }
 
 
@@ -374,10 +601,107 @@ def branch_summary(state):
     return out
 
 
-def effective_price(product):
+WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday",
+            "Friday", "Saturday", "Sunday"]
+
+
+def _as_date(value):
+    if value is None:
+        return date.today()
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    try:
+        return date.fromisoformat(str(value)[:10])
+    except Exception:
+        return date.today()
+
+
+def campaign_active_on(campaign, today=None):
+    if not campaign.get("active", True):
+        return False
+    today = _as_date(today)
+    days = campaign.get("days") or []
+    if days and today.weekday() not in [int(d) for d in days]:
+        return False
+    start = str(campaign.get("start_date") or "")[:10]
+    end = str(campaign.get("end_date") or "")[:10]
+    if start and today.isoformat() < start:
+        return False
+    if end and today.isoformat() > end:
+        return False
+    return True
+
+
+def active_offer_campaigns(state, today=None):
+    return [c for c in state.get("offer_campaigns", [])
+            if campaign_active_on(c, today)]
+
+
+def campaign_percent_for(state, product, today=None):
+    """Best active offer-day % for a product (0 = none)."""
+    best = 0.0
+    for c in active_offer_campaigns(state, today):
+        scope = c.get("scope") or "All"
+        if scope == "Category" and normalize_category(
+                product.get("category")) != normalize_category(
+                c.get("category")):
+            continue
+        if scope == "Product" and c.get("product_id") != product["id"]:
+            continue
+        best = max(best, float(c.get("percent") or 0))
+    return min(100.0, best)
+
+
+def add_offer_campaign(state, name, percent, scope="All",
+                       category="", product_id="", days=None,
+                       start_date="", end_date="", active=True):
+    name = (name or "").strip()
+    if not name:
+        raise ValueError("Offer name is needed (example Friday Offer).")
+    percent = float(percent or 0)
+    if percent <= 0 or percent > 100:
+        raise ValueError("Discount % must be 1 to 100.")
+    if scope not in ("All", "Category", "Product"):
+        scope = "All"
+    if scope == "Category" and not category:
+        raise ValueError("Choose a category for this offer.")
+    if scope == "Product" and not find_product(state, product_id):
+        raise ValueError("Choose a product for this offer.")
+    counters = state.setdefault("counters", {})
+    n = int(counters.get("offer") or 1)
+    counters["offer"] = n + 1
+    campaign = {"id": "OFF-%03d" % n, "name": name,
+                "percent": percent, "scope": scope,
+                "category": normalize_category(category)
+                if category else "",
+                "product_id": product_id or "",
+                "days": sorted({int(d) for d in (days or [])
+                                if 0 <= int(d) <= 6}),
+                "start_date": str(start_date or "")[:10],
+                "end_date": str(end_date or "")[:10],
+                "active": bool(active)}
+    state.setdefault("offer_campaigns", []).append(campaign)
+    return campaign
+
+
+def delete_offer_campaign(state, campaign_id):
+    state["offer_campaigns"] = [
+        c for c in state.get("offer_campaigns", [])
+        if c["id"] != campaign_id]
+    return True
+
+
+def effective_price(product, state=None, today=None):
     price = float(product.get("price") or 0)
     offer = float(product.get("offer_price") or 0)
-    return offer if 0 < offer < price else price
+    best = offer if 0 < offer < price else price
+    if state is not None:
+        pct = campaign_percent_for(state, product, today)
+        if pct:
+            best = min(best, round(price * (1 - pct / 100.0), 2))
+    return best
 
 
 def category_counts(state):
@@ -489,8 +813,9 @@ def stock_value_report(state, branch_id=None):
     for p in state["products"]:
         stock = product_branch_stock(p, branch_id)
         cost = float(p.get("cost_price") or 0)
-        sale = effective_price(p)
+        sale = effective_price(p, state)
         rows.append({"product_id": p["id"], "name": p["name"],
+                     "barcode": p.get("barcode", ""),
                      "stock": stock, "unit": p["unit"],
                      "cost_price": cost, "sale_price": sale,
                      "value_cost": round(stock * cost, 2),
@@ -528,7 +853,7 @@ def inventory_dashboard(state, today=None, branch_id=None):
         c["value_cost"] = round(c["value_cost"] + stock * float(
             x.get("cost_price") or 0), 2)
         c["value_sale"] = round(c["value_sale"] + stock *
-                                effective_price(x), 2)
+                                effective_price(x, state), 2)
     by_category = [cats[c] for c in CATEGORIES if c in cats]
     # sold qty per product (orders + bills, cancelled/void excluded)
     sold = {}
@@ -546,13 +871,14 @@ def inventory_dashboard(state, today=None, branch_id=None):
     for x in products:
         stock = product_branch_stock(x, branch_id)
         rows.append({"product_id": x["id"], "name": x["name"],
+                     "barcode": x.get("barcode", ""),
                      "category": normalize_category(x.get("category")),
                      "stock": stock, "unit": x["unit"],
                      "cost_price": float(x.get("cost_price") or 0),
-                     "sale_price": effective_price(x),
+                     "sale_price": effective_price(x, state),
                      "value_cost": round(stock * float(
                          x.get("cost_price") or 0), 2),
-                     "value_sale": round(stock * effective_price(x), 2),
+                     "value_sale": round(stock * effective_price(x, state), 2),
                      "sold_qty": sold.get(x["id"], sold.get(x["name"], 0.0)),
                      "out": is_out_of_stock(x, branch_id),
                      "expiry_date": x.get("expiry_date", ""),
@@ -598,11 +924,13 @@ def inventory_csv(state, branch_id=None):
     import io as _io
     buf = _io.StringIO()
     w = _csv.writer(buf)
-    w.writerow(["Product", "Category", "Stock", "Unit", "Status",
+    w.writerow(["Product", "Barcode", "Category", "Stock", "Unit",
+                "Status",
                 "Cost price", "Sale price", "Value (cost)",
                 "Value (sale)", "Sold qty", "Expiry date", "Supplier"])
     for r in inventory_dashboard(state, branch_id=branch_id)["rows"]:
-        w.writerow([r["name"], r["category"], r["stock"], r["unit"],
+        w.writerow([r["name"], r.get("barcode", ""), r["category"],
+                    r["stock"], r["unit"],
                     "Out of stock" if r["out"] else "In stock",
                     r["cost_price"], r["sale_price"], r["value_cost"],
                     r["value_sale"], r["sold_qty"], r["expiry_date"],
@@ -713,7 +1041,14 @@ def receipt_text(state, order):
     if order.get("delivery_charge"):
         lines.append("Delivery: %s" % money(
             state, order["delivery_charge"]))
+    if order.get("points_used"):
+        lines.append("Points used: %g (-%s)" % (
+            float(order["points_used"]),
+            money(state, order.get("points_discount", 0))))
     lines += ["TOTAL: %s" % money(state, order["total"])]
+    if order.get("points_earned"):
+        lines.append("Points earned: %g"
+                     % float(order["points_earned"]))
     if order.get("payment_method"):
         lines.append("Payment: %s" % order["payment_method"])
         if order["payment_method"] == "Bank transfer" \
@@ -943,7 +1278,17 @@ def can_access(user, section):
         return False
     if user.get("role") == "main":
         return True
-    return section in (user.get("permissions") or [])
+    perms = user.get("permissions") or []
+    if section == "Barcode" and ("Products" in perms
+                                 or "Billing" in perms):
+        return True
+    if section == "Offers" and ("Products" in perms
+                                or "Settings" in perms):
+        return True
+    if section == "Customers" and ("Orders" in perms
+                                   or "Settings" in perms):
+        return True
+    return section in perms
 
 
 def allowed_sections(user):
@@ -982,15 +1327,20 @@ def visible_products(state, category="All", search="",
         if category != "All" and \
                 normalize_category(p.get("category")) != category:
             continue
-        if q and q not in p["name"].lower():
+        if q and q not in p["name"].lower() \
+                and q not in normalize_barcode(
+                    p.get("barcode")).lower() \
+                and q not in p["id"].lower() \
+                and q not in normalize_category(
+                    p.get("category")).lower():
             continue
         out.append(p)
     if sort == "Name A-Z":
         out.sort(key=lambda p: p["name"].lower())
     elif sort == "Price: low to high":
-        out.sort(key=lambda p: effective_price(p))
+        out.sort(key=lambda p: effective_price(p, state))
     elif sort == "Price: high to low":
-        out.sort(key=lambda p: -effective_price(p))
+        out.sort(key=lambda p: -effective_price(p, state))
     else:  # Featured first, then name
         out.sort(key=lambda p: (not p.get("featured"),
                                 p["name"].lower()))
@@ -1000,10 +1350,16 @@ def visible_products(state, category="All", search="",
 def add_product(state, name, category, price, unit, stock,
                 image_url="", offer_price=0.0, featured=False,
                 expiry_date="", supplier="", cost_price=0.0,
-                branch_id=""):
+                branch_id="", barcode=""):
     name = (name or "").strip()
     if not name:
         raise ValueError("Product name is needed.")
+    barcode = normalize_barcode(barcode)
+    if barcode and find_product_by_barcode(state, barcode):
+        raise ValueError("Barcode %s is already used by %s." % (
+            barcode, find_product_by_barcode(state, barcode)["name"]))
+    if not barcode:
+        barcode = generate_barcode(state)
     n = state["counters"]["product"]
     state["counters"]["product"] = n + 1
     p = {"id": "PRD-%03d" % n, "name": name,
@@ -1016,6 +1372,7 @@ def add_product(state, name, category, price, unit, stock,
          "expiry_date": (expiry_date or "").strip(),
          "supplier": (supplier or "").strip(),
          "manual_out": False, "cost_price": float(cost_price or 0),
+         "barcode": barcode,
          "branch_stock": {resolve_branch_id(state, branch_id):
                           float(stock)}}
     state["products"].append(p)
@@ -1033,6 +1390,13 @@ def update_product(state, product_id, **fields):
     for k in ("name", "unit", "image_url", "expiry_date", "supplier"):
         if k in fields:
             p[k] = str(fields[k] or "").strip()
+    if "barcode" in fields:
+        code = normalize_barcode(fields["barcode"])
+        other = find_product_by_barcode(state, code) if code else None
+        if other and other["id"] != p["id"]:
+            raise ValueError("Barcode %s is already used by %s."
+                             % (code, other["name"]))
+        p["barcode"] = code or generate_barcode(state)
     if "category" in fields:
         p["category"] = normalize_category(fields["category"])
     branch_id = resolve_branch_id(state, fields.get("branch_id", ""))
@@ -1086,15 +1450,170 @@ def bulk_edit_products(state, category="All", price_percent=0.0,
     return changed
 
 
+
+# ------------------------------------------------- customers + points
+def find_customer(state, customer_id):
+    for c in state.get("customers", []):
+        if c["id"] == customer_id:
+            return c
+    return None
+
+
+def find_customer_by_phone(state, phone):
+    given = _norm_phone(phone)
+    if not given:
+        return None
+    for c in state.get("customers", []):
+        saved = _norm_phone(c.get("phone"))
+        if given == saved or (len(saved) >= 8
+                              and given.endswith(saved[-8:])) \
+                or (len(given) >= 8 and saved.endswith(given[-8:])):
+            return c
+    return None
+
+
+def register_customer(state, name, phone, password, address=""):
+    name, phone = (name or "").strip(), (phone or "").strip()
+    if not name or not phone:
+        raise ValueError("Name and phone are needed.")
+    if len(password or "") < 4:
+        raise ValueError("Password must be at least 4 characters.")
+    if find_customer_by_phone(state, phone):
+        raise ValueError("This phone is already registered. "
+                         "Please login.")
+    counters = state.setdefault("counters", {})
+    n = int(counters.get("customer") or 1)
+    counters["customer"] = n + 1
+    salt, digest = hash_password(password)
+    customer = {"id": "CUST-%04d" % n, "name": name, "phone": phone,
+                "address": (address or "").strip(), "salt": salt,
+                "hash": digest, "points": 0.0,
+                "created_at": _now(), "active": True}
+    state.setdefault("customers", []).append(customer)
+    return customer
+
+
+def login_customer(state, phone, password):
+    customer = find_customer_by_phone(state, phone)
+    if not customer or not customer.get("active", True):
+        return None
+    _, digest = hash_password(password or "", customer["salt"])
+    return customer if hmac.compare_digest(
+        digest, customer["hash"]) else None
+
+
+def update_customer_profile(state, customer_id, name=None,
+                            address=None):
+    customer = find_customer(state, customer_id)
+    if not customer:
+        raise ValueError("Customer not found.")
+    if name is not None and name.strip():
+        customer["name"] = name.strip()
+    if address is not None:
+        customer["address"] = address.strip()
+    return customer
+
+
+def points_balance(customer):
+    return float((customer or {}).get("points") or 0)
+
+
+def adjust_points(state, customer_id, points, reason="", ref=""):
+    customer = find_customer(state, customer_id)
+    if not customer:
+        raise ValueError("Customer not found.")
+    points = float(points or 0)
+    customer["points"] = round(max(
+        0.0, points_balance(customer) + points), 2)
+    entry = {"created_at": _now(), "customer_id": customer["id"],
+             "phone": customer.get("phone", ""), "points": points,
+             "reason": reason or "Points adjustment", "ref": ref,
+             "balance_after": customer["points"]}
+    state.setdefault("points_ledger", []).append(entry)
+    return entry
+
+
+def points_history(state, customer_id):
+    return [e for e in reversed(state.get("points_ledger", []))
+            if e.get("customer_id") == customer_id]
+
+
+def points_value(state, points):
+    s = state["settings"]
+    redeem_points = float(s.get("redeem_points") or 100)
+    redeem_amount = float(s.get("redeem_amount") or 5)
+    if redeem_points <= 0:
+        return 0.0
+    return round(float(points or 0) * redeem_amount
+                 / redeem_points, 2)
+
+
+def max_redeem_points(state, customer, subtotal):
+    if not customer:
+        return 0.0
+    s = state["settings"]
+    max_amount = float(subtotal or 0) * float(
+        s.get("redeem_max_percent") or 0) / 100.0
+    redeem_points = float(s.get("redeem_points") or 100)
+    redeem_amount = float(s.get("redeem_amount") or 5)
+    if redeem_amount <= 0:
+        return 0.0
+    by_value = max_amount * redeem_points / redeem_amount
+    return float(int(min(points_balance(customer), by_value)))
+
+
+def earn_points_for_doc(state, doc):
+    """Points on delivered order / paid bill, once, by phone."""
+    if doc.get("points_earned") or doc.get("status") in (
+            "Cancelled", "Void"):
+        return 0.0
+    customer = find_customer(state, doc.get("customer_id", "")) \
+        or find_customer_by_phone(state, doc.get("phone", ""))
+    if not customer:
+        return 0.0
+    rate = float(state["settings"].get("points_per_amount") or 0)
+    earned = float(int(float(doc.get("total") or 0) * rate))
+    doc["points_earned"] = earned
+    doc["points_customer_id"] = customer["id"]
+    if earned:
+        adjust_points(state, customer["id"], earned,
+                      "Points earned", doc["id"])
+    return earned
+
+
+def reverse_points_for_doc(state, doc):
+    """Undo earned + refund redeemed points (cancel/void), once."""
+    if doc.get("points_reversed"):
+        return
+    doc["points_reversed"] = True
+    customer = find_customer(
+        state, doc.get("points_customer_id")
+        or doc.get("customer_id", "")) \
+        or find_customer_by_phone(state, doc.get("phone", ""))
+    if not customer:
+        return
+    if float(doc.get("points_earned") or 0):
+        adjust_points(state, customer["id"],
+                      -float(doc["points_earned"]),
+                      "Points removed (cancelled)", doc["id"])
+        doc["points_earned"] = 0.0
+    if float(doc.get("points_used") or 0) \
+            and not doc.get("points_refunded"):
+        adjust_points(state, customer["id"],
+                      float(doc["points_used"]),
+                      "Points refunded (cancelled)", doc["id"])
+        doc["points_refunded"] = True
+
+
 # ----------------------------------------------------------------- cart
-def cart_lines(state, cart):
+def cart_lines(state, cart, today=None):
     """cart: {product_id: qty} -> priced lines (skips gone/hidden)."""
     lines = []
     for pid, qty in (cart or {}).items():
         p = find_product(state, pid)
         if not p or qty <= 0:
             continue
-        price = effective_price(p)
+        price = effective_price(p, state, today)
         lines.append({"product_id": pid, "name": p["name"],
                       "category": normalize_category(
                           p.get("category")),
@@ -1106,30 +1625,48 @@ def cart_lines(state, cart):
 
 
 def cart_total(state, cart, fulfilment="Delivery", coupon_code="",
-               branch_id=""):
-    lines = cart_lines(state, cart)
+               branch_id="", points_redeem=0, customer_id="",
+               today=None):
+    lines = cart_lines(state, cart, today)
     subtotal = round(sum(l["total"] for l in lines), 2)
     discount = coupon_discount(state, coupon_code, subtotal)
+    customer = find_customer(state, customer_id) if customer_id \
+        else None
+    points_used = 0.0
+    points_discount = 0.0
+    if customer and float(points_redeem or 0) > 0:
+        points_used = min(float(int(points_redeem)),
+                          max_redeem_points(
+                              state, customer,
+                              max(0.0, subtotal - discount)))
+        points_discount = min(points_value(state, points_used),
+                              max(0.0, subtotal - discount))
     free_above = float(state["settings"].get(
         "free_delivery_above") or 0)
     delivery = float(branch_setting(state, branch_id,
                                     "delivery_charge") or 0) \
         if (fulfilment == "Delivery" and lines) else 0.0
-    if free_above and subtotal - discount >= free_above:
+    if free_above and subtotal - discount - points_discount \
+            >= free_above:
         delivery = 0.0
     return {"lines": lines, "subtotal": subtotal,
-            "discount": discount,
+            "discount": round(discount + points_discount, 2),
+            "coupon_discount": discount,
+            "points_used": points_used,
+            "points_discount": points_discount,
             "coupon_code": (coupon_code or "").strip().upper()
             if discount else "",
             "delivery_charge": delivery,
-            "total": round(subtotal - discount + delivery, 2)}
+            "total": round(subtotal - discount - points_discount
+                           + delivery, 2)}
 
 
 # --------------------------------------------------------------- orders
 def place_order(state, cart, name, phone, address="",
                 fulfilment="Delivery", note="", slot_date="",
                 time_slot="", coupon_code="", now=None,
-                payment_method="", branch_id=""):
+                payment_method="", branch_id="",
+                customer_id="", points_redeem=0):
     name = (name or "").strip()
     phone = (phone or "").strip()
     if not name or not phone:
@@ -1156,7 +1693,12 @@ def place_order(state, cart, name, phone, address="",
             raise ValueError("Date cannot be in the past.")
         slot_date = chosen.isoformat()
     branch_id = resolve_branch_id(state, branch_id)
-    calc = cart_total(state, cart, fulfilment, coupon_code, branch_id)
+    customer = find_customer(state, customer_id) \
+        if customer_id else find_customer_by_phone(state, phone)
+    calc = cart_total(state, cart, fulfilment, coupon_code, branch_id,
+                      points_redeem=points_redeem,
+                      customer_id=customer["id"] if customer else "",
+                      today=(now or datetime.now()).date())
     if not calc["lines"]:
         raise ValueError("Cart is empty.")
     min_order = float(branch_setting(state, branch_id,
@@ -1182,6 +1724,10 @@ def place_order(state, cart, name, phone, address="",
         "items": calc["lines"], "subtotal": calc["subtotal"],
         "discount": calc["discount"],
         "coupon_code": calc["coupon_code"],
+        "customer_id": customer["id"] if customer else "",
+        "points_used": calc["points_used"],
+        "points_discount": calc["points_discount"],
+        "points_earned": 0.0,
         "slot_date": slot_date, "time_slot": time_slot,
         "delivery_charge": calc["delivery_charge"],
         "payment_method": payment_method,
@@ -1191,6 +1737,9 @@ def place_order(state, cart, name, phone, address="",
         "status": "Pending", "stock_deducted": False,
     }
     state["orders"].append(order)
+    if calc["points_used"] and customer:
+        adjust_points(state, customer["id"], -calc["points_used"],
+                      "Points redeemed", order["id"])
     return order
 
 
@@ -1267,6 +1816,10 @@ def set_order_status(state, order_id, status):
                               branch_id=o.get("branch_id", ""))
         o["stock_deducted"] = False
     o["status"] = status
+    if status == "Delivered":
+        earn_points_for_doc(state, o)
+    if status == "Cancelled":
+        reverse_points_for_doc(state, o)
     return o
 
 
@@ -1278,18 +1831,23 @@ def set_order_paid(state, order_id, paid):
     return o
 
 
-PAYMENT_METHODS = ["Cash", "Card", "Transfer"]
+PAYMENT_METHODS = ["Cash", "Card", "QR / Online", "Transfer"]
 
 
-def bill_calc(state, cart, discount_percent=0.0, paid=0.0):
-    lines = cart_lines(state, cart)
+def bill_calc(state, cart, discount_percent=0.0, paid=0.0,
+              points_discount=0.0, today=None):
+    lines = cart_lines(state, cart, today)
     subtotal = round(sum(l["total"] for l in lines), 2)
     pct = min(100.0, max(0.0, float(discount_percent or 0)))
     discount = round(subtotal * pct / 100.0, 2)
-    total = round(subtotal - discount, 2)
+    points_discount = round(min(float(points_discount or 0),
+                                max(0.0, subtotal - discount)), 2)
+    total = round(subtotal - discount - points_discount, 2)
     paid = max(0.0, float(paid or 0))
     return {"lines": lines, "subtotal": subtotal,
-            "discount_percent": pct, "discount": discount,
+            "discount_percent": pct,
+            "discount": round(discount + points_discount, 2),
+            "points_discount": points_discount,
             "total": total, "paid": paid,
             "change": round(max(0.0, paid - total), 2),
             "due": round(max(0.0, total - paid), 2)}
@@ -1297,9 +1855,19 @@ def bill_calc(state, cart, discount_percent=0.0, paid=0.0):
 
 def create_bill(state, cart, customer_name="", phone="",
                 discount_percent=0.0, payment_method="Cash",
-                paid=0.0, branch_id=""):
+                paid=0.0, branch_id="", points_redeem=0,
+                today=None):
     """POS-style walk-in bill: stock decreases, BILL-1001…"""
-    calc = bill_calc(state, cart, discount_percent, paid)
+    customer = find_customer_by_phone(state, phone)
+    pre = bill_calc(state, cart, discount_percent, paid,
+                    today=today)
+    points_used = 0.0
+    if customer and float(points_redeem or 0) > 0:
+        points_used = min(float(int(points_redeem)),
+                          max_redeem_points(state, customer,
+                                            pre["total"]))
+    calc = bill_calc(state, cart, discount_percent, paid,
+                     points_value(state, points_used), today=today)
     if not calc["lines"]:
         raise ValueError("Bill is empty. Add products first.")
     if payment_method not in PAYMENT_METHODS:
@@ -1325,6 +1893,10 @@ def create_bill(state, cart, customer_name="", phone="",
             "discount": calc["discount"],
             "discount_percent": calc["discount_percent"],
             "coupon_code": "", "slot_date": "", "time_slot": "",
+            "customer_id": customer["id"] if customer else "",
+            "points_used": points_used,
+            "points_discount": calc["points_discount"],
+            "points_earned": 0.0,
             "delivery_charge": 0.0, "total": calc["total"],
             "paid": calc["paid"], "change": calc["change"],
             "due": calc["due"], "payment_method": payment_method,
@@ -1340,6 +1912,10 @@ def create_bill(state, cart, customer_name="", phone="",
                           reason="Quick bill", ref=bill["id"],
                           branch_id=branch_id)
     state.setdefault("bills", []).append(bill)
+    if points_used and customer:
+        adjust_points(state, customer["id"], -points_used,
+                      "Points redeemed", bill["id"])
+    earn_points_for_doc(state, bill)
     return bill
 
 
@@ -1368,6 +1944,7 @@ def void_bill(state, bill_id):
                               branch_id=b.get("branch_id", ""))
         b["stock_deducted"] = False
     b["status"] = "Void"
+    reverse_points_for_doc(state, b)
     return b
 
 
@@ -1426,9 +2003,17 @@ def bank_transfer_ready(state):
                 or (s.get("bank_iban") or "").strip())
 
 
+def pay_online_ready(state):
+    s = state["settings"]
+    return bool((s.get("payment_qr_url") or "").strip()
+                or (s.get("payment_link") or "").strip())
+
+
 def payment_options(state, fulfilment="Delivery"):
     when = "delivery" if fulfilment == "Delivery" else "pickup"
     opts = ["Cash on " + when, "Card on " + when]
+    if pay_online_ready(state):
+        opts.append("Pay online (QR / link)")
     if bank_transfer_ready(state):
         opts.append("Bank transfer")
     return opts
@@ -1437,6 +2022,11 @@ def payment_options(state, fulfilment="Delivery"):
 def payment_instruction(state, order):
     method = order.get("payment_method") or "Cash on delivery"
     total = money(state, order.get("total", 0))
+    if method == "Pay online (QR / link)":
+        return ("Pay %s now: scan the payment QR or tap "
+                "Pay now, write your Order ID %s in the payment "
+                "note, then send the payment screenshot to the "
+                "shop on WhatsApp." % (total, order.get("id", "")))
     if method == "Bank transfer":
         s = state["settings"]
         bits = ["Please transfer %s to:" % total]
@@ -1590,10 +2180,16 @@ def _merge_defaults(state):
     state["counters"].setdefault("bill", 1001)
     state["counters"].setdefault("branch", 2)
     state["counters"].setdefault("sub_admin", 1)
+    state["counters"].setdefault("barcode", 1)
     if not state.get("branches"):
         state["branches"] = empty_state()["branches"]
     state.setdefault("sub_admins", [])
     state.setdefault("login_log", [])
+    state.setdefault("offer_campaigns", [])
+    state.setdefault("customers", [])
+    state.setdefault("points_ledger", [])
+    state["counters"].setdefault("customer", 1)
+    state["counters"].setdefault("offer", 1)
     for doc in list(state.get("orders", [])) + list(
             state.get("bills", [])):
         doc.setdefault("branch_id", DEFAULT_BRANCH_ID)
@@ -1611,6 +2207,7 @@ def _merge_defaults(state):
             p["branch_stock"] = {DEFAULT_BRANCH_ID:
                                  float(p.get("stock") or 0)}
         _sync_product_stock(p)
+    ensure_barcodes(state)
     return state
 
 
@@ -1908,6 +2505,23 @@ def _print_buttons(state, doc, packing=False):
             key="pack_" + doc["id"])
 
 
+def _pay_now_block(state, order=None):
+    """Payment QR + Pay now link, only when admin set them."""
+    s = state["settings"]
+    qr = (s.get("payment_qr_url") or "").strip()
+    link = (s.get("payment_link") or "").strip()
+    if not qr and not link:
+        return
+    st.markdown("**📱 Pay online** — scan the QR or tap Pay now."
+                + (" Write Order ID **%s** in the payment note."
+                   % order["id"] if order else ""))
+    if qr:
+        st.image(qr, width=220)
+    if link:
+        st.link_button("💳 Pay now", link, type="primary",
+                       use_container_width=True)
+
+
 def _shop_branch_id(state):
     bid = st.session_state.get("branch_id", "")
     bid = resolve_branch_id(state, bid)
@@ -1949,7 +2563,7 @@ def _folder_products(state, folder, wishlist):
         return products
     if folder == "Offers":
         return [p for p in products
-                if effective_price(p) < float(p["price"])]
+                if effective_price(p, state) < float(p["price"])]
     if folder == "Popular":
         return [p for p in products if p.get("featured")]
     if folder == "Favourites":
@@ -1960,7 +2574,7 @@ def _folder_products(state, folder, wishlist):
 
 def _product_card(state, p, branch_id, cart, wishlist):
     in_stock = not is_out_of_stock(p, branch_id)
-    price = effective_price(p)
+    price = effective_price(p, state)
     on_offer = price < float(p["price"])
     with st.container(border=True):
         photo = product_photo(p)
@@ -2062,7 +2676,7 @@ def _product_grid(state, products, branch_id, cart, wishlist):
 
 def _mini_card(state, p, branch_id, cart, key_prefix):
     in_stock = not is_out_of_stock(p, branch_id)
-    price = effective_price(p)
+    price = effective_price(p, state)
     with st.container(border=True):
         photo = product_photo(p)
         if photo:
@@ -2103,12 +2717,16 @@ def _home_sections(state, branch_id, cart, wishlist):
     """Smart home: banners, category chips, popular + offers rows."""
     free_above = float(state["settings"].get(
         "free_delivery_above") or 0)
+    todays = active_offer_campaigns(state)
+    offer_banner = ("🏷️ %s\n%g%% OFF today — tap to shop" % (
+        todays[0]["name"], float(todays[0]["percent"]))
+        if todays else "🏷️ Offers today\nSave more, shop smart")
     banners = [
         ("🚚 FREE delivery\n%s" % (
             "on orders above " + money(state, free_above)
             if free_above else "fast delivery to your door"),
          "Popular"),
-        ("🏷️ Offers today\nSave more, shop smart", "Offers"),
+        (offer_banner, "Offers"),
         ("🥦 Fresh vegetables\nDaily fresh, best price",
          "Vegetables"),
     ]
@@ -2196,7 +2814,7 @@ def shop_page(state):
     wishlist = st.session_state.setdefault("wishlist", [])
     search = st.text_input(
         "🔎 Search products", key="shop_search",
-        placeholder="Search rice, milk, tomato…")
+        placeholder="Search name or scan/type barcode…")
     folder = st.session_state.get("shop_folder")
     if search and search.strip():
         st.markdown('<div class="folder-title">🔎 Results for '
@@ -2312,8 +2930,32 @@ def cart_page(state):
     time_slot = c2.selectbox("%s time" % fulfilment,
                              get_time_slots(state))
     coupon_code = st.text_input("Coupon code (if you have one)")
+    customer = _customer(state)
+    points_redeem = 0
+    if customer:
+        pre = cart_total(state, cart, fulfilment, coupon_code,
+                         branch_id)
+        max_pts = max_redeem_points(
+            state, customer,
+            max(0.0, pre["subtotal"] - pre["coupon_discount"]))
+        st.info("⭐ You have %g points (= %s). You can use up "
+                "to %g points on this order." % (
+                    points_balance(customer),
+                    money(state, points_value(
+                        state, points_balance(customer))),
+                    max_pts))
+        if max_pts > 0:
+            points_redeem = st.number_input(
+                "Use points (0 = save points)", min_value=0.0,
+                max_value=float(max_pts), step=1.0,
+                key="cart_points")
+    else:
+        st.caption("👤 Login/Register in Account to earn and "
+                   "use points. Guest order also works.")
     calc = cart_total(state, cart, fulfilment, coupon_code,
-                      branch_id)
+                      branch_id, points_redeem=points_redeem,
+                      customer_id=customer["id"]
+                      if customer else "")
     if coupon_code.strip() and not calc["discount"]:
         st.caption("Coupon not valid for this order.")
     min_order = float(branch_setting(state, branch_id,
@@ -2339,8 +2981,10 @@ def cart_page(state):
         '<div class="card">Subtotal: <b>%s</b>%s<br>Delivery '
         'charge: <b>%s</b>%s<br>Total to pay: <b>%s</b></div>' % (
             money(state, calc["subtotal"]),
-            ("<br>Coupon discount: <b>-%s</b>"
-             % money(state, calc["discount"]))
+            ("<br>Discount: <b>-%s</b>%s"
+             % (money(state, calc["discount"]),
+                " (⭐ %g points)" % calc["points_used"]
+                if calc["points_used"] else ""))
             if calc["discount"] else "",
             delivery_text, extra,
             money(state, calc["total"])), unsafe_allow_html=True)
@@ -2353,8 +2997,16 @@ def cart_page(state):
         horizontal=True)
     if payment_method == "Bank transfer":
         st.info("Bank details will show after you place the order.")
+    if payment_method == "Pay online (QR / link)":
+        _pay_now_block(state)
+        st.caption("You can pay now or after placing the order — "
+                   "write your Order ID in the payment note.")
     st.caption("No account needed — order as guest with your phone.")
     profile = st.session_state.setdefault("profile", {})
+    if customer:
+        profile = {"name": customer["name"],
+                   "phone": customer["phone"],
+                   "address": customer.get("address", "")}
     with st.form("checkout"):
         name = st.text_input("Your name *",
                              value=profile.get("name", ""))
@@ -2373,7 +3025,10 @@ def cart_page(state):
                     note, slot_date=slot_date.isoformat(),
                     time_slot=time_slot, coupon_code=coupon_code,
                     payment_method=payment_method,
-                    branch_id=branch_id)
+                    branch_id=branch_id,
+                    customer_id=customer["id"]
+                    if customer else "",
+                    points_redeem=points_redeem)
                 st.session_state.profile = {
                     "name": name.strip(), "phone": phone.strip(),
                     "address": address.strip()}
@@ -2412,6 +3067,13 @@ def done_page(state):
                 order["status"]),
             unsafe_allow_html=True)
         st.info("💳 " + payment_instruction(state, order))
+        if order.get("points_used"):
+            st.success("⭐ Used %g points (-%s)." % (
+                float(order["points_used"]),
+                money(state, order.get("points_discount", 0))))
+        st.caption("⭐ Points are added after delivery.")
+        if payment_status(order)["pending"] > 0:
+            _pay_now_block(state, order)
         st.write(_timeline(order))
         shop_phone = state["settings"].get("shop_phone", "")
         link = whatsapp_link(
@@ -2461,8 +3123,17 @@ def my_order_page(state):
                 money(state, pay["pending"]),
                 order["status"]), unsafe_allow_html=True)
         st.write(_timeline(order))
+        if order.get("points_used") or order.get("points_earned"):
+            st.info("⭐ Points used: %g · Points earned: %g" % (
+                float(order.get("points_used") or 0),
+                float(order.get("points_earned") or 0)))
+        customer = _customer(state)
+        if customer:
+            st.caption("⭐ Your points balance: %g"
+                       % points_balance(customer))
         if pay["pending"] > 0:
             st.info("💳 " + payment_instruction(state, order))
+            _pay_now_block(state, order)
         if st.button("🔁 Reorder — add same items to cart",
                      type="primary", use_container_width=True):
             st.session_state.branch_id = resolve_branch_id(
@@ -2479,6 +3150,124 @@ def my_order_page(state):
                 st.session_state.page = "cart"
                 st.rerun()
         _print_buttons(state, order)
+
+
+
+def _customer(state):
+    cid = st.session_state.get("customer_id", "")
+    return find_customer(state, cid) if cid else None
+
+
+def account_page(state):
+    st.header("👤 My account")
+    customer = _customer(state)
+    if not customer:
+        st.caption("Register to save address, see orders and "
+                   "earn points. Guest order also works.")
+        tab = st.radio("Account", ["Login", "Register"],
+                       horizontal=True)
+        if tab == "Register":
+            with st.form("customer_register"):
+                name = st.text_input("Your name *")
+                phone = st.text_input("Phone / WhatsApp *")
+                address = st.text_area("Delivery address")
+                password = st.text_input("Password *",
+                                         type="password")
+                again = st.text_input("Password again",
+                                      type="password")
+                if st.form_submit_button("✅ Register",
+                                         type="primary",
+                                         use_container_width=True):
+                    if password != again:
+                        st.error("Passwords do not match.")
+                    else:
+                        try:
+                            customer = register_customer(
+                                state, name, phone, password,
+                                address)
+                            _save(state)
+                            st.session_state.customer_id = \
+                                customer["id"]
+                            st.session_state.profile = {
+                                "name": customer["name"],
+                                "phone": customer["phone"],
+                                "address": customer["address"]}
+                            st.success("Welcome, %s!"
+                                       % customer["name"])
+                            st.rerun()
+                        except ValueError as exc:
+                            st.error(str(exc))
+        else:
+            with st.form("customer_login"):
+                phone = st.text_input("Phone / WhatsApp")
+                password = st.text_input("Password",
+                                         type="password")
+                if st.form_submit_button("🔐 Login",
+                                         type="primary",
+                                         use_container_width=True):
+                    customer = login_customer(state, phone,
+                                              password)
+                    if not customer:
+                        st.error("Wrong phone or password.")
+                    else:
+                        st.session_state.customer_id = customer["id"]
+                        st.session_state.profile = {
+                            "name": customer["name"],
+                            "phone": customer["phone"],
+                            "address": customer.get("address", "")}
+                        st.rerun()
+        return
+    s = state["settings"]
+    st.markdown(
+        '<div class="card"><b>%s</b> · %s<br>📍 %s<br>'
+        '⭐ Points: <b>%g</b> (= %s) · Earn %g point(s) per %s '
+        'spent</div>' % (
+            _html.escape(customer["name"]),
+            _html.escape(customer["phone"]),
+            _html.escape(customer.get("address") or "No address"),
+            points_balance(customer),
+            money(state, points_value(
+                state, points_balance(customer))),
+            float(s.get("points_per_amount") or 0),
+            money(state, 1)), unsafe_allow_html=True)
+    with st.expander("✏️ Edit name / address"):
+        with st.form("customer_profile"):
+            name = st.text_input("Name", value=customer["name"])
+            address = st.text_area(
+                "Delivery address",
+                value=customer.get("address", ""))
+            if st.form_submit_button("Save profile"):
+                update_customer_profile(state, customer["id"],
+                                        name, address)
+                _save(state)
+                st.success("Saved.")
+                st.rerun()
+    st.markdown("**🧾 My orders**")
+    orders = [o for o in reversed(state["orders"])
+              if o.get("customer_id") == customer["id"]
+              or _norm_phone(o.get("phone"))
+              == _norm_phone(customer["phone"])]
+    if not orders:
+        st.info("No orders yet.")
+    for o in orders[:20]:
+        pay = payment_status(o)
+        st.write("**%s** · %s · %s · %s · ⭐ +%g / -%g points" % (
+            o["id"], o["status"], money(state, o["total"]),
+            pay["label"], float(o.get("points_earned") or 0),
+            float(o.get("points_used") or 0)))
+    st.markdown("**⭐ Points history**")
+    history = points_history(state, customer["id"])
+    if not history:
+        st.caption("No points yet. Order and earn points!")
+    for e in history[:20]:
+        st.write("%s · %+g points · %s %s · Balance %g" % (
+            str(e["created_at"])[:16].replace("T", " "),
+            float(e["points"]), e["reason"], e.get("ref", ""),
+            float(e["balance_after"])))
+    if st.button("Logout"):
+        st.session_state.pop("customer_id", None)
+        st.session_state.page = "shop"
+        st.rerun()
 
 
 def admin_login_page(state):
@@ -2623,6 +3412,8 @@ def admin_products(state, branch_id="All", user=None):
             image_url = st.text_input("Image URL (optional)")
             if image_url.strip():
                 st.image(image_url.strip(), width=140)
+            barcode = st.text_input(
+                "Barcode (blank = auto-make new barcode)")
             if st.form_submit_button("Add product", type="primary"):
                 try:
                     add_product(
@@ -2632,7 +3423,7 @@ def admin_products(state, branch_id="All", user=None):
                         expiry_date=expiry.isoformat()
                         if expiry else "", supplier=supplier,
                         cost_price=cost_price,
-                        branch_id=write_branch)
+                        branch_id=write_branch, barcode=barcode)
                     _save(state)
                     st.success("Product added.")
                     st.rerun()
@@ -2652,10 +3443,13 @@ def admin_products(state, branch_id="All", user=None):
                 _save(state)
                 st.success("Updated %d product(s)." % changed)
                 st.rerun()
-    search = st.text_input("🔎 Search products", key="admin_search")
+    search = st.text_input(
+        "🔎 Search products (name or barcode)", key="admin_search")
     for p in visible_products(state, "All", search) + \
             [p for p in state["products"] if p.get("hidden")
-             and search.strip().lower() in p["name"].lower()]:
+             and (search.strip().lower() in p["name"].lower()
+                  or search.strip().lower() in normalize_barcode(
+                      p.get("barcode")).lower())]:
         with st.expander("%s %s — %s/%s · stock %s%s" % (
                 CATEGORY_ICONS.get(p["category"], ""), p["name"],
                 money(state, p["price"]), p["unit"],
@@ -2709,9 +3503,16 @@ def admin_products(state, branch_id="All", user=None):
                     value=p.get("image_url", ""))
                 if image_url.strip():
                     st.image(image_url.strip(), width=140)
+                barcode = st.text_input(
+                    "Barcode (blank = auto-make new barcode)",
+                    value=p.get("barcode", ""))
+                st.markdown(barcode_svg(p.get("barcode", ""),
+                                        width=180, height=48),
+                            unsafe_allow_html=True)
                 hidden = st.checkbox("Hide from shop",
                                      value=bool(p.get("hidden")))
                 if st.form_submit_button("Save product"):
+                  try:
                     update_product(
                         state, p["id"], name=name, category=category,
                         unit=unit, price=price, stock=stock,
@@ -2720,10 +3521,12 @@ def admin_products(state, branch_id="All", user=None):
                         expiry_date=expiry.isoformat()
                         if expiry else "", supplier=supplier,
                         cost_price=cost_price,
-                        branch_id=write_branch)
+                        branch_id=write_branch, barcode=barcode)
                     _save(state)
                     st.success("Saved.")
                     st.rerun()
+                  except ValueError as exc:
+                    st.error(str(exc))
             if p.get("manual_out"):
                 if st.button("✅ Mark in stock",
                              key="pin_" + p["id"]):
@@ -2735,6 +3538,11 @@ def admin_products(state, branch_id="All", user=None):
                 set_manual_out(state, p["id"], True)
                 _save(state)
                 st.rerun()
+            st.download_button(
+                "🏷️ Print barcode tag",
+                data=barcode_labels_html(state, [p], "small", 1),
+                file_name="tag-%s.html" % p["id"],
+                mime="text/html", key="tag_" + p["id"])
             confirm = st.checkbox("Confirm delete " + p["name"],
                                   key="delc_" + p["id"])
             if st.button("🗑 Delete product", key="del_" + p["id"],
@@ -2749,13 +3557,50 @@ def admin_billing(state, branch_id="All", user=None):
     st.subheader("🧾 Billing — %s" % branch_name(
         state, write_branch))
     bill_cart = st.session_state.setdefault("bill_cart", {})
-    search = st.text_input("🔎 Search product to add",
+    st.markdown("**📷 Barcode scan** — scan with USB/Bluetooth "
+                "scanner, or type barcode and press Enter. "
+                "Item adds to the bill.")
+    with st.form("bill_scan", clear_on_submit=True):
+        scan_code = st.text_input(
+            "Scan / type barcode", key="bill_scan_code",
+            placeholder="Scan barcode here…")
+        if st.form_submit_button("➕ Add scanned item",
+                                 type="primary"):
+            try:
+                prod = scan_to_cart(state, bill_cart, scan_code,
+                                    write_branch)
+                st.success("Added: %s" % prod["name"])
+                st.rerun()
+            except ValueError as exc:
+                st.error(str(exc))
+    with st.expander("📷 Camera scan (phone camera)"):
+        st.caption("Take a photo of the barcode. If it cannot "
+                   "read, type the barcode number in the scan "
+                   "box above — that always works.")
+        photo = st.camera_input("Barcode photo", key="bill_camera")
+        if photo is not None and st.button(
+                "Read barcode from photo", key="bill_camera_read"):
+            code = decode_barcode_image(photo.getvalue())
+            if not code:
+                st.error("Could not read barcode from photo. "
+                         "Type the number in the scan box.")
+            else:
+                try:
+                    prod = scan_to_cart(state, bill_cart, code,
+                                        write_branch)
+                    st.success("Added: %s (%s)"
+                               % (prod["name"], code))
+                    st.rerun()
+                except ValueError as exc:
+                    st.error(str(exc))
+    search = st.text_input("🔎 Search product to add (name/barcode)",
                            key="bill_search")
     for p in visible_products(state, "All", search)[:20]:
         c1, c2 = st.columns([3, 1])
-        c1.write("**%s** · %s/%s · stock %s%s" % (
-            p["name"], money(state, effective_price(p)), p["unit"],
+        c1.write("**%s** · %s/%s · stock %s · 🏷️ %s%s" % (
+            p["name"], money(state, effective_price(p, state)), p["unit"],
             _qty_text(product_branch_stock(p, write_branch)),
+            p.get("barcode", ""),
             " · ❌ Out of stock"
             if is_out_of_stock(p, write_branch) else ""))
         if c2.button("➕ Add", key="billadd_" + p["id"],
@@ -2799,14 +3644,26 @@ def admin_billing(state, branch_id="All", user=None):
         c1, c2 = st.columns(2)
         cust_name = c1.text_input("Customer name (optional)",
                                   key="bill_name")
-        cust_phone = c2.text_input("Customer phone (optional)",
-                                   key="bill_phone")
+        cust_phone = c2.text_input(
+            "Customer phone (points)", key="bill_phone")
+        bill_customer = find_customer_by_phone(state, cust_phone)
+        bill_points = 0
+        if bill_customer:
+            st.caption("⭐ %s has %g points." % (
+                bill_customer["name"],
+                points_balance(bill_customer)))
+            bill_points = st.number_input(
+                "Use customer points", min_value=0.0,
+                max_value=float(max_redeem_points(
+                    state, bill_customer, calc["total"])),
+                step=1.0, key="bill_points")
         if st.button("✅ Save bill", type="primary",
                      use_container_width=True):
             try:
                 bill = create_bill(state, bill_cart, cust_name,
                                    cust_phone, discount_pct, payment,
-                                   paid, branch_id=write_branch)
+                                   paid, branch_id=write_branch,
+                                   points_redeem=bill_points)
                 _save(state)
                 st.session_state.bill_cart = {}
                 st.session_state.last_bill = bill["id"]
@@ -2847,6 +3704,190 @@ def admin_billing(state, branch_id="All", user=None):
                 void_bill(state, b["id"])
                 _save(state)
                 st.rerun()
+
+
+
+def admin_barcode_tags(state, branch_id="All", user=None):
+    st.subheader("🏷️ Barcode tags")
+    st.caption("Print price tags with barcode. Stick the tag on "
+               "the shelf/product, then scan it in Billing.")
+    ensure_barcodes(state)
+    c1, c2, c3 = st.columns(3)
+    scope = c1.selectbox("Tags for",
+                         ["All products", "One category",
+                          "Choose products"])
+    size_label = c2.selectbox(
+        "Tag size", ["Small shelf tag (50×30mm)",
+                     "Medium tag (70×40mm)"])
+    copies = c3.number_input("Copies of each tag", min_value=1,
+                             max_value=50, value=1, step=1)
+    products = [p for p in state["products"] if not p.get("hidden")]
+    if scope == "One category":
+        cat = st.selectbox("Category", CATEGORIES)
+        products = [p for p in products
+                    if normalize_category(p["category"]) == cat]
+    elif scope == "Choose products":
+        labels = {p["id"]: "%s · %s · %s" % (
+            p["name"], money(state, effective_price(p, state)),
+            p.get("barcode", "")) for p in products}
+        chosen = st.multiselect("Products", list(labels),
+                                format_func=lambda i: labels[i])
+        products = [p for p in products if p["id"] in chosen]
+    st.write("**%d tag(s)** will print." % (
+        len(products) * int(copies)))
+    for p in products[:30]:
+        st.write("• %s — %s/%s — 🏷️ %s" % (
+            p["name"], money(state, effective_price(p, state)),
+            p["unit"], p.get("barcode", "")))
+    if products:
+        st.download_button(
+            "🖨️ Print barcode tags",
+            data=barcode_labels_html(
+                state, products,
+                "medium" if size_label.startswith("Medium")
+                else "small", int(copies)),
+            file_name="barcode-tags.html", mime="text/html",
+            type="primary", use_container_width=True)
+        st.caption("Download opens the print page — print on "
+                   "sticker/label paper or normal paper and cut.")
+    with st.expander("❓ How barcode works"):
+        st.markdown(
+            "1. Every product gets a barcode number "
+            "(Products → edit product). Blank = app makes one.\n"
+            "2. Print tags here and stick on shelf/product.\n"
+            "3. In **Billing**, scan the tag with a USB/Bluetooth "
+            "scanner — item adds to the bill. No scanner? Type "
+            "the barcode number and press Enter.\n"
+            "4. Product already has a printed barcode (company "
+            "packet)? Type that number in the product Barcode "
+            "box — scanning the packet will work.")
+
+
+
+def admin_offers(state, branch_id="All", user=None):
+    st.subheader("🏷️ Offers & discount days")
+    todays = active_offer_campaigns(state)
+    if todays:
+        st.success("Today's offer: " + ", ".join(
+            "%s %g%% OFF" % (c["name"], float(c["percent"]))
+            for c in todays))
+    else:
+        st.info("No offer running today.")
+    with st.expander("➕ Add offer / offer days", expanded=True):
+        with st.form("add_offer"):
+            name = st.text_input(
+                "Offer name (example Friday Offer)")
+            c1, c2 = st.columns(2)
+            percent = c1.number_input("Discount %", min_value=1.0,
+                                      max_value=100.0, value=10.0,
+                                      step=1.0)
+            scope = c2.selectbox(
+                "Offer for", ["All", "Category", "Product"],
+                format_func=lambda x: {
+                    "All": "All products",
+                    "Category": "One category",
+                    "Product": "One product"}[x])
+            category = st.selectbox("Category", CATEGORIES)
+            labels = {p["id"]: p["name"]
+                      for p in state["products"]}
+            product_id = st.selectbox(
+                "Product", list(labels) or [""],
+                format_func=lambda i: labels.get(i, ""))
+            day_names = st.multiselect(
+                "Offer days (empty = every day)", WEEKDAYS,
+                default=["Friday"])
+            c3, c4 = st.columns(2)
+            start = c3.date_input("Start date (optional)",
+                                  value=None)
+            end = c4.date_input("End date (optional)", value=None)
+            if st.form_submit_button("✅ Add offer",
+                                     type="primary"):
+                try:
+                    add_offer_campaign(
+                        state, name, percent, scope, category,
+                        product_id,
+                        [WEEKDAYS.index(d) for d in day_names],
+                        start.isoformat() if start else "",
+                        end.isoformat() if end else "")
+                    _save(state)
+                    st.success("Offer added.")
+                    st.rerun()
+                except ValueError as exc:
+                    st.error(str(exc))
+    for c in state.get("offer_campaigns", []):
+        days = ", ".join(WEEKDAYS[d] for d in c.get("days", [])) \
+            or "Every day"
+        target = c.get("category") if c["scope"] == "Category" \
+            else (find_product(state, c.get("product_id", ""))
+                  or {}).get("name", "") \
+            if c["scope"] == "Product" else "All products"
+        st.write("**%s** · %g%% OFF · %s · %s · %s%s" % (
+            c["name"], float(c["percent"]), target, days,
+            "ON" if c.get("active", True) else "OFF",
+            " · %s to %s" % (c["start_date"], c["end_date"])
+            if c.get("start_date") or c.get("end_date") else ""))
+        c1, c2 = st.columns(2)
+        if c1.button("Turn %s" % ("off" if c.get("active", True)
+                                  else "on"),
+                     key="off_toggle_" + c["id"]):
+            c["active"] = not c.get("active", True)
+            _save(state)
+            st.rerun()
+        if c2.button("🗑 Delete offer", key="off_del_" + c["id"]):
+            delete_offer_campaign(state, c["id"])
+            _save(state)
+            st.rerun()
+    st.caption("Offer price shows automatically in shop, cart, "
+               "billing and orders on offer days. Product offer "
+               "price (Products tab) also works every day — "
+               "customer gets the lower price.")
+
+
+def admin_customers(state, branch_id="All", user=None):
+    st.subheader("👥 Customers & points")
+    search = st.text_input("🔎 Search customer name/phone",
+                           key="cust_search")
+    q = search.strip().lower()
+    customers = [c for c in state.get("customers", [])
+                 if not q or q in c["name"].lower()
+                 or q in _norm_phone(c["phone"])]
+    st.caption("%d registered customer(s) · ⭐ %g points total"
+               % (len(state.get("customers", [])),
+                  sum(points_balance(c)
+                      for c in state.get("customers", []))))
+    if not customers:
+        st.info("No registered customers yet. Customer registers "
+                "in 👤 Account.")
+    for c in customers:
+        orders = [o for o in state["orders"]
+                  if o.get("customer_id") == c["id"]
+                  or _norm_phone(o.get("phone"))
+                  == _norm_phone(c["phone"])]
+        spent = sum(o["total"] for o in orders
+                    if o["status"] != "Cancelled")
+        with st.expander("%s · %s · ⭐ %g points · %d orders · %s"
+                         % (c["name"], c["phone"],
+                            points_balance(c), len(orders),
+                            money(state, spent))):
+            st.write("📍 %s" % (c.get("address") or "No address"))
+            link = whatsapp_link(c["phone"])
+            if link:
+                st.link_button("💬 WhatsApp " + c["name"], link)
+            with st.form("points_" + c["id"]):
+                change = st.number_input(
+                    "Add/remove points (+50 or -50)", step=1.0)
+                reason = st.text_input("Reason",
+                                       value="Admin adjustment")
+                if st.form_submit_button("Save points"):
+                    adjust_points(state, c["id"], change, reason)
+                    _save(state)
+                    st.success("Points saved.")
+                    st.rerun()
+            for e in points_history(state, c["id"])[:10]:
+                st.caption("%s · %+g · %s %s · Balance %g" % (
+                    str(e["created_at"])[:16].replace("T", " "),
+                    float(e["points"]), e["reason"],
+                    e.get("ref", ""), float(e["balance_after"])))
 
 
 def admin_stock(state, branch_id="All", user=None):
@@ -3144,6 +4185,37 @@ def admin_settings(state, branch_id="All", user=None):
             value=s.get("bank_account", ""))
         bank_iban = c8.text_input(
             "IBAN", value=s.get("bank_iban", ""))
+        st.markdown("**📱 Pay online QR / link**")
+        st.caption("Paste your bank/Fawran payment QR image URL "
+                   "and/or payment link. Customer sees Pay now "
+                   "at checkout. Leave empty to hide.")
+        payment_qr_url = st.text_input(
+            "Payment QR image URL",
+            value=s.get("payment_qr_url", ""))
+        if payment_qr_url.strip():
+            st.image(payment_qr_url.strip(), width=180)
+        payment_link = st.text_input(
+            "Payment link (https://…)",
+            value=s.get("payment_link", ""))
+        st.markdown("**⭐ Loyalty points**")
+        c9, c10 = st.columns(2)
+        points_per_amount = c9.number_input(
+            "Points earned per 1 spent", min_value=0.0,
+            value=float(s.get("points_per_amount") or 0), step=0.5)
+        redeem_max_percent = c10.number_input(
+            "Max points discount % of order", min_value=0.0,
+            max_value=100.0,
+            value=float(s.get("redeem_max_percent") or 0),
+            step=1.0)
+        c11, c12 = st.columns(2)
+        redeem_points = c11.number_input(
+            "Redeem: points needed", min_value=1.0,
+            value=float(s.get("redeem_points") or 100), step=10.0)
+        redeem_amount = c12.number_input(
+            "Redeem: amount given", min_value=0.0,
+            value=float(s.get("redeem_amount") or 5), step=1.0)
+        st.caption("Example: 100 points = QAR 5 off, max 20% "
+                   "of the order.")
         slots_text = st.text_area(
             "Order time slots (one per line)",
             value="\n".join(get_time_slots(state)))
@@ -3160,6 +4232,13 @@ def admin_settings(state, branch_id="All", user=None):
                      bank_name=bank_name.strip(),
                      bank_account=bank_account.strip(),
                      bank_iban=bank_iban.strip(),
+                     payment_qr_url=payment_qr_url.strip(),
+                     payment_link=payment_link.strip(),
+                     points_per_amount=float(points_per_amount),
+                     redeem_points=float(redeem_points),
+                     redeem_amount=float(redeem_amount),
+                     redeem_max_percent=float(
+                         redeem_max_percent),
                      time_slots=[x.strip() for x in
                                  slots_text.splitlines()
                                  if x.strip()]
@@ -3309,6 +4388,18 @@ def admin_settings(state, branch_id="All", user=None):
                           for x in logs[:30]])
             else:
                 st.caption("No logins recorded yet.")
+    with st.expander("❓ How payment works"):
+        st.markdown(
+            "**Customer online order:** customer chooses Cash/Card "
+            "on delivery, Bank transfer, or Pay online (QR/link) "
+            "at checkout. For QR/link and bank transfer, customer "
+            "pays and writes the Order ID in the payment note, "
+            "then sends screenshot on WhatsApp.\n\n"
+            "**You:** check money received, open Orders, write "
+            "Paid amount. Status becomes Paid / Partly paid / "
+            "Payment pending for customer in My order.\n\n"
+            "**In shop (Billing):** scan barcode, take Cash/Card/"
+            "QR, write Paid amount, app shows Change. Print bill.")
     with st.expander("🎟️ Coupons"):
         for cpn in state.get("coupons", []):
             st.write("**%s** · %s %s · min %s · %s" % (
@@ -3472,7 +4563,9 @@ def admin_page(state):
             "%s (%s)" % (p["name"], p.get("expiry_date", ""))
             for p in near[:10]))
     icons = {"Billing": "🧾 Billing", "Orders": "📋 Orders",
-             "Products": "🧺 Products", "Stock": "📦 Stock",
+             "Products": "🧺 Products", "Barcode": "🏷️ Barcode tags",
+             "Offers": "🏷️ Offers", "Customers": "👥 Customers",
+             "Stock": "📦 Stock",
              "Inventory": "🗃️ Inventory", "Reports": "📊 Reports",
              "Settings": "⚙️ Settings"}
     sections = allowed_sections(user)
@@ -3490,6 +4583,12 @@ def admin_page(state):
             admin_orders(state, branch_id, user)
         elif section == "Products":
             admin_products(state, branch_id, user)
+        elif section == "Barcode":
+            admin_barcode_tags(state, branch_id, user)
+        elif section == "Offers":
+            admin_offers(state, branch_id, user)
+        elif section == "Customers":
+            admin_customers(state, branch_id, user)
         elif section == "Stock":
             admin_stock(state, branch_id, user)
         elif section == "Inventory":
@@ -3523,13 +4622,14 @@ def main():
     cart_count = sum(
         (st.session_state.get("cart") or {}).values())
     with st.container(key="bottom_nav"):
-        nav = st.columns(4)
+        nav = st.columns(5)
         for col, label, target in (
                 (nav[0], "📁 Folders", "shop"),
                 (nav[1], "🧺 Cart (%d)" % cart_count
                  if cart_count else "🧺 Cart", "cart"),
                 (nav[2], "🔎 My order", "myorder"),
-                (nav[3], "🔐 Admin", "admin")):
+                (nav[3], "👤 Account", "account"),
+                (nav[4], "🔐 Admin", "admin")):
             if col.button(
                     label, use_container_width=True,
                     key="nav_" + target,
@@ -3547,6 +4647,8 @@ def main():
         done_page(state)
     elif page == "myorder":
         my_order_page(state)
+    elif page == "account":
+        account_page(state)
     elif page == "admin":
         if st.session_state.get("admin"):
             admin_page(state)
