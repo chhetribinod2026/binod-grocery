@@ -19,6 +19,7 @@ order is Cancelled, its stock is put back.
 """
 import hashlib
 import hmac
+import html as _html
 import json
 import os
 import re
@@ -89,7 +90,8 @@ def starter_products():
              "image_url": "", "hidden": False, "starter": True,
              "offer_price": 0.0, "featured": n in (
                  "Tomato", "Banana", "Milk 1L", "Eggs (12 pcs)",
-                 "Chicken"), "expiry_date": "", "supplier": ""}
+                 "Chicken"), "expiry_date": "", "supplier": "",
+             "manual_out": False, "cost_price": 0.0}
             for i, (n, c, p, u, s) in enumerate(rows)]
 
 
@@ -110,9 +112,12 @@ def empty_state():
             "low_stock_threshold": 5.0,
             "free_delivery_above": 0.0,
         },
-        "counters": {"order": 1001, "product": 100},
+        "counters": {"order": 1001, "product": 100, "bill": 1001},
         "products": starter_products(),
         "orders": [],
+        "bills": [],
+        "stock_ledger": [],
+        "notify_requests": [],
         "coupons": [],
     }
 
@@ -175,6 +180,118 @@ def low_stock_products(state, threshold=None):
             <= float(threshold)]
 
 
+def is_out_of_stock(product):
+    return bool(product.get("manual_out")) or \
+        float(product.get("stock") or 0) <= 0
+
+
+def out_of_stock_products(state):
+    return [p for p in state["products"]
+            if not p.get("hidden") and is_out_of_stock(p)]
+
+
+def _ledger_entry(state, product, kind, qty_change, supplier="",
+                  cost=0.0, reason="", ref="", when=""):
+    entry = {"id": "STK-%d" % (len(state.setdefault(
+                 "stock_ledger", [])) + 1),
+             "created_at": when or _now(),
+             "product_id": product["id"],
+             "product_name": product["name"], "kind": kind,
+             "qty_change": float(qty_change),
+             "stock_after": float(product.get("stock") or 0),
+             "supplier": (supplier or "").strip(),
+             "cost": float(cost or 0),
+             "reason": (reason or "").strip(), "ref": ref}
+    state["stock_ledger"].append(entry)
+    return entry
+
+
+def add_stock_purchase(state, product_id, qty, supplier="",
+                       cost=0.0, when=""):
+    """Stock in: purchase from supplier (qty added, cost recorded)."""
+    p = find_product(state, product_id)
+    if not p:
+        raise ValueError("Product not found.")
+    qty = float(qty)
+    if qty <= 0:
+        raise ValueError("Quantity must be more than 0.")
+    p["stock"] = float(p.get("stock") or 0) + qty
+    if float(cost or 0) > 0:
+        p["cost_price"] = float(cost)
+    if supplier:
+        p["supplier"] = supplier.strip()
+    if p["stock"] > 0:
+        p["manual_out"] = False
+    return _ledger_entry(state, p, "Purchase", qty, supplier,
+                         cost, "Stock purchase", "", when)
+
+
+def adjust_stock(state, product_id, qty_change, reason=""):
+    """Stock adjustment: qty_change can be + or - (damage, count…)."""
+    p = find_product(state, product_id)
+    if not p:
+        raise ValueError("Product not found.")
+    qty_change = float(qty_change)
+    if qty_change == 0:
+        raise ValueError("Adjustment quantity cannot be 0.")
+    p["stock"] = max(0.0, float(p.get("stock") or 0) + qty_change)
+    return _ledger_entry(state, p, "Adjustment", qty_change,
+                         reason=reason or "Manual adjustment")
+
+
+def set_manual_out(state, product_id, out=True):
+    """Admin one-tap mark out of stock / back in stock."""
+    p = find_product(state, product_id)
+    if not p:
+        raise ValueError("Product not found.")
+    p["manual_out"] = bool(out)
+    return p
+
+
+def stock_history(state, product_id=""):
+    rows = state.get("stock_ledger", [])
+    if product_id:
+        rows = [r for r in rows if r.get("product_id") == product_id]
+    return list(reversed(rows))
+
+
+def stock_value_report(state):
+    rows, total_cost, total_sale = [], 0.0, 0.0
+    for p in state["products"]:
+        stock = float(p.get("stock") or 0)
+        cost = float(p.get("cost_price") or 0)
+        sale = effective_price(p)
+        rows.append({"product_id": p["id"], "name": p["name"],
+                     "stock": stock, "unit": p["unit"],
+                     "cost_price": cost, "sale_price": sale,
+                     "value_cost": round(stock * cost, 2),
+                     "value_sale": round(stock * sale, 2),
+                     "out": is_out_of_stock(p)})
+        total_cost += stock * cost
+        total_sale += stock * sale
+    return {"rows": rows, "total_cost": round(total_cost, 2),
+            "total_sale": round(total_sale, 2),
+            "out_count": len(out_of_stock_products(state)),
+            "low_count": len(low_stock_products(state))}
+
+
+def add_notify_request(state, product_id, name, phone):
+    """Customer 'Notify me' for an out-of-stock product."""
+    p = find_product(state, product_id)
+    if not p:
+        raise ValueError("Product not found.")
+    name, phone = (name or "").strip(), (phone or "").strip()
+    if not name or not phone:
+        raise ValueError("Name and phone are needed.")
+    req = {"id": "NTF-%d" % (len(state.setdefault(
+               "notify_requests", [])) + 1),
+           "created_at": _now(), "product_id": product_id,
+           "product_name": p["name"], "name": name, "phone": phone,
+           "done": False}
+    state["notify_requests"].append(req)
+    return req
+
+
 def near_expiry_products(state, days=7, today=None):
     today = today or date.today()
     out = []
@@ -228,8 +345,12 @@ def coupon_discount(state, code, subtotal):
 
 def receipt_text(state, order):
     s = state["settings"]
-    lines = [s.get("shop_name") or "Supermarket",
-             "Order: %s" % order["id"],
+    lines = [s.get("shop_name") or "Supermarket"]
+    if s.get("shop_phone"):
+        lines.append("Phone: " + s["shop_phone"])
+    lines += [("%s: %s" % (
+                 "Bill" if str(order["id"]).startswith("BILL")
+                 else "Order", order["id"])),
              "Placed: %s" % str(order.get("created_at", ""))[:16]
              .replace("T", " "),
              "Customer: %s (%s)" % (order["customer_name"],
@@ -246,22 +367,86 @@ def receipt_text(state, order):
     lines += ["-" * 32,
               "Subtotal: %s" % money(state, order["subtotal"])]
     if order.get("discount"):
+        label = order.get("coupon_code") or (
+            "%g%%" % float(order["discount_percent"])
+            if order.get("discount_percent") else "")
         lines.append("Discount (%s): -%s" % (
-            order.get("coupon_code", ""),
-            money(state, order["discount"])))
-    lines += ["Delivery: %s" % money(state,
-                                      order["delivery_charge"]),
-              "TOTAL: %s" % money(state, order["total"]),
-              "Paid: %s" % money(state, order.get("paid", 0)),
-              "Status: %s" % order["status"],
-              "Thank you!"]
+            label, money(state, order["discount"])))
+    if order.get("delivery_charge"):
+        lines.append("Delivery: %s" % money(
+            state, order["delivery_charge"]))
+    lines += ["TOTAL: %s" % money(state, order["total"])]
+    if order.get("payment_method"):
+        lines.append("Payment: %s" % order["payment_method"])
+    lines.append("Paid: %s" % money(state, order.get("paid", 0)))
+    if float(order.get("paid", 0)) > float(order["total"]):
+        lines.append("Change: %s" % money(
+            state, float(order["paid"]) - float(order["total"])))
+    elif float(order.get("paid", 0)) < float(order["total"]):
+        lines.append("Due: %s" % money(
+            state, float(order["total"]) - float(order.get("paid", 0))))
+    lines += ["Status: %s" % order["status"], "Thank you!"]
     return "\n".join(lines)
+
+
+def _print_html(title, body_text):
+    """80mm print-ready HTML; opening it opens the print dialog."""
+    return ("<!DOCTYPE html><html><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width,"
+            "initial-scale=1'><title>%s</title><style>"
+            "@page{size:80mm auto;margin:4mm}"
+            "body{font-family:monospace;font-size:13px;width:72mm;"
+            "margin:0 auto;color:#000}"
+            "pre{white-space:pre-wrap;word-break:break-word;"
+            "font-family:monospace;margin:0}"
+            "</style></head><body><pre>%s</pre>"
+            "<script>window.onload=function(){window.print();};"
+            "</script></body></html>"
+            % (_html.escape(title), _html.escape(body_text)))
+
+
+def print_invoice_html(state, doc):
+    """80mm bill/invoice for an order or a quick bill."""
+    return _print_html("%s %s" % (
+        state["settings"].get("shop_name") or "Supermarket",
+        doc["id"]), receipt_text(state, doc))
+
+
+def packing_slip_text(state, order):
+    """Packing/kitchen slip: items + qty + address + slot, no prices."""
+    s = state["settings"]
+    lines = [s.get("shop_name") or "Supermarket",
+             "PACKING SLIP", "Order: %s" % order["id"],
+             "Placed: %s" % str(order.get("created_at", ""))[:16]
+             .replace("T", " "),
+             "Customer: %s (%s)" % (order["customer_name"],
+                                    order["phone"]),
+             order["fulfilment"] + (
+                 " · %s · %s" % (order.get("slot_date", ""),
+                                 order.get("time_slot", ""))
+                 if order.get("time_slot") else "")]
+    if order.get("address"):
+        lines.append("Address: " + order["address"])
+    lines.append("-" * 32)
+    for l in order["items"]:
+        lines.append("[ ] %s x %s %s" % (
+            l["name"], "%g" % float(l["qty"]), l.get("unit", "")))
+    if order.get("note"):
+        lines += ["-" * 32, "Note: " + order["note"]]
+    lines.append("Status: %s" % order["status"])
+    return "\n".join(lines)
+
+
+def print_packing_html(state, order):
+    return _print_html("Packing %s" % order["id"],
+                       packing_slip_text(state, order))
 
 
 def sales_report(state):
     by_day, by_cat, top, customers = {}, {}, {}, {}
-    for o in state["orders"]:
-        if o["status"] == "Cancelled":
+    docs = list(state["orders"]) + list(state.get("bills", []))
+    for o in docs:
+        if o["status"] in ("Cancelled", "Void"):
             continue
         day = str(o.get("created_at", ""))[:10]
         d = by_day.setdefault(day, {"orders": 0, "sales": 0.0})
@@ -274,12 +459,13 @@ def sales_report(state):
             t = top.setdefault(l["name"], {"qty": 0.0, "sales": 0.0})
             t["qty"] += float(l["qty"])
             t["sales"] = round(t["sales"] + float(l["total"]), 2)
-        key = _norm_phone(o["phone"]) or o["phone"]
-        cu = customers.setdefault(key, {
-            "name": o["customer_name"], "phone": o["phone"],
-            "orders": 0, "spent": 0.0})
-        cu["orders"] += 1
-        cu["spent"] = round(cu["spent"] + float(o["total"]), 2)
+        if o.get("phone"):
+            key = _norm_phone(o["phone"]) or o["phone"]
+            cu = customers.setdefault(key, {
+                "name": o["customer_name"], "phone": o["phone"],
+                "orders": 0, "spent": 0.0})
+            cu["orders"] += 1
+            cu["spent"] = round(cu["spent"] + float(o["total"]), 2)
     return {"by_day": by_day, "by_category": by_cat,
             "top_products": sorted(top.items(),
                                    key=lambda kv: -kv[1]["sales"]),
@@ -372,7 +558,7 @@ def visible_products(state, category="All", search="",
 
 def add_product(state, name, category, price, unit, stock,
                 image_url="", offer_price=0.0, featured=False,
-                expiry_date="", supplier=""):
+                expiry_date="", supplier="", cost_price=0.0):
     name = (name or "").strip()
     if not name:
         raise ValueError("Product name is needed.")
@@ -386,8 +572,12 @@ def add_product(state, name, category, price, unit, stock,
          "offer_price": float(offer_price or 0),
          "featured": bool(featured),
          "expiry_date": (expiry_date or "").strip(),
-         "supplier": (supplier or "").strip()}
+         "supplier": (supplier or "").strip(),
+         "manual_out": False, "cost_price": float(cost_price or 0)}
     state["products"].append(p)
+    if float(stock or 0):
+        _ledger_entry(state, p, "Opening stock", float(stock),
+                      supplier, cost_price, "Product added")
     return p
 
 
@@ -400,12 +590,17 @@ def update_product(state, product_id, **fields):
             p[k] = str(fields[k] or "").strip()
     if "category" in fields:
         p["category"] = normalize_category(fields["category"])
-    for k in ("price", "stock", "offer_price"):
+    old_stock = float(p.get("stock") or 0)
+    for k in ("price", "stock", "offer_price", "cost_price"):
         if k in fields:
             p[k] = float(fields[k] or 0)
-    for k in ("hidden", "featured"):
+    for k in ("hidden", "featured", "manual_out"):
         if k in fields:
             p[k] = bool(fields[k])
+    if "stock" in fields and float(p["stock"]) != old_stock:
+        _ledger_entry(state, p, "Adjustment",
+                      float(p["stock"]) - old_stock,
+                      reason="Manual stock edit")
     p["starter"] = False
     return p
 
@@ -434,6 +629,8 @@ def bulk_edit_products(state, category="All", price_percent=0.0,
         if stock_add:
             p["stock"] = max(0.0, float(p["stock"])
                              + float(stock_add))
+            _ledger_entry(state, p, "Adjustment", float(stock_add),
+                          reason="Bulk stock edit")
         p["starter"] = False
         changed += 1
     return changed
@@ -510,6 +707,8 @@ def place_order(state, cart, name, phone, address="",
                          % money(state, min_order))
     for line in calc["lines"]:
         p = find_product(state, line["product_id"])
+        if p and is_out_of_stock(p):
+            raise ValueError("%s is out of stock." % p["name"])
         if p and float(p["stock"]) < line["qty"]:
             raise ValueError("Only %s %s of %s in stock."
                              % (p["stock"], p["unit"], p["name"]))
@@ -586,12 +785,16 @@ def set_order_status(state, order_id, status):
             p = find_product(state, line["product_id"])
             if p:
                 p["stock"] = max(0.0, float(p["stock"]) - line["qty"])
+                _ledger_entry(state, p, "Order sale", -line["qty"],
+                              reason="Order confirmed", ref=o["id"])
         o["stock_deducted"] = True
     if status == "Cancelled" and o.get("stock_deducted"):
         for line in o["items"]:
             p = find_product(state, line["product_id"])
             if p:
                 p["stock"] = float(p["stock"]) + line["qty"]
+                _ledger_entry(state, p, "Order cancel", line["qty"],
+                              reason="Order cancelled", ref=o["id"])
         o["stock_deducted"] = False
     o["status"] = status
     return o
@@ -605,11 +808,108 @@ def set_order_paid(state, order_id, paid):
     return o
 
 
+PAYMENT_METHODS = ["Cash", "Card", "Transfer"]
+
+
+def bill_calc(state, cart, discount_percent=0.0, paid=0.0):
+    lines = cart_lines(state, cart)
+    subtotal = round(sum(l["total"] for l in lines), 2)
+    pct = min(100.0, max(0.0, float(discount_percent or 0)))
+    discount = round(subtotal * pct / 100.0, 2)
+    total = round(subtotal - discount, 2)
+    paid = max(0.0, float(paid or 0))
+    return {"lines": lines, "subtotal": subtotal,
+            "discount_percent": pct, "discount": discount,
+            "total": total, "paid": paid,
+            "change": round(max(0.0, paid - total), 2),
+            "due": round(max(0.0, total - paid), 2)}
+
+
+def create_bill(state, cart, customer_name="", phone="",
+                discount_percent=0.0, payment_method="Cash",
+                paid=0.0):
+    """POS-style walk-in bill: stock decreases, BILL-1001…"""
+    calc = bill_calc(state, cart, discount_percent, paid)
+    if not calc["lines"]:
+        raise ValueError("Bill is empty. Add products first.")
+    if payment_method not in PAYMENT_METHODS:
+        payment_method = "Cash"
+    for line in calc["lines"]:
+        p = find_product(state, line["product_id"])
+        if p and is_out_of_stock(p):
+            raise ValueError("%s is out of stock." % p["name"])
+        if p and float(p["stock"]) < line["qty"]:
+            raise ValueError("Only %s %s of %s in stock."
+                             % (p["stock"], p["unit"], p["name"]))
+    state["counters"].setdefault("bill", 1001)
+    n = state["counters"]["bill"]
+    state["counters"]["bill"] = n + 1
+    bill = {"id": "BILL-%d" % n, "created_at": _now(),
+            "customer_name": (customer_name or "").strip()
+            or "Walk-in customer",
+            "phone": (phone or "").strip(), "address": "",
+            "fulfilment": "Walk-in", "note": "",
+            "items": calc["lines"], "subtotal": calc["subtotal"],
+            "discount": calc["discount"],
+            "discount_percent": calc["discount_percent"],
+            "coupon_code": "", "slot_date": "", "time_slot": "",
+            "delivery_charge": 0.0, "total": calc["total"],
+            "paid": calc["paid"], "change": calc["change"],
+            "due": calc["due"], "payment_method": payment_method,
+            "status": "Paid" if calc["due"] <= 0 else "Due",
+            "stock_deducted": True}
+    for line in calc["lines"]:
+        p = find_product(state, line["product_id"])
+        if p:
+            p["stock"] = max(0.0, float(p["stock"]) - line["qty"])
+            _ledger_entry(state, p, "Bill sale", -line["qty"],
+                          reason="Quick bill", ref=bill["id"])
+    state.setdefault("bills", []).append(bill)
+    return bill
+
+
+def find_bill(state, bill_id):
+    bid = (bill_id or "").strip().upper()
+    for b in state.get("bills", []):
+        if b["id"] == bid:
+            return b
+    return None
+
+
+def void_bill(state, bill_id):
+    b = find_bill(state, bill_id)
+    if not b:
+        raise ValueError("Bill not found.")
+    if b["status"] == "Void":
+        return b
+    if b.get("stock_deducted"):
+        for line in b["items"]:
+            p = find_product(state, line["product_id"])
+            if p:
+                p["stock"] = float(p["stock"]) + line["qty"]
+                _ledger_entry(state, p, "Bill void", line["qty"],
+                              reason="Bill voided", ref=b["id"])
+        b["stock_deducted"] = False
+    b["status"] = "Void"
+    return b
+
+
 def dashboard_summary(state, today=None):
     today = today or datetime.now().date().isoformat()
     orders = state["orders"]
-    live = [o for o in orders if o["status"] != "Cancelled"]
+    bills = [b for b in state.get("bills", [])
+             if b["status"] != "Void"]
+    live = [o for o in orders if o["status"] != "Cancelled"] + bills
     return {
+        "today_bills": sum(1 for b in bills
+                           if b["created_at"][:10] == today),
+        "today_billing_total": round(sum(
+            b["total"] for b in bills
+            if b["created_at"][:10] == today), 2),
+        "out_of_stock": len(out_of_stock_products(state)),
+        "notify_pending": sum(
+            1 for r in state.get("notify_requests", [])
+            if not r.get("done")),
         "today_orders": sum(1 for o in orders
                             if o["created_at"][:10] == today),
         "pending": sum(1 for o in orders if o["status"] == "Pending"),
@@ -693,12 +993,19 @@ def _merge_defaults(state):
             for sub, subval in val.items():
                 state[key].setdefault(sub, subval)
     state.setdefault("coupons", [])
+    state.setdefault("bills", [])
+    state.setdefault("stock_ledger", [])
+    state.setdefault("notify_requests", [])
+    state.setdefault("counters", {"order": 1001, "product": 100})
+    state["counters"].setdefault("bill", 1001)
     for p in state.get("products", []):
         p["category"] = normalize_category(p.get("category"))
         p.setdefault("offer_price", 0.0)
         p.setdefault("featured", False)
         p.setdefault("expiry_date", "")
         p.setdefault("supplier", "")
+        p.setdefault("manual_out", False)
+        p.setdefault("cost_price", 0.0)
     return state
 
 
@@ -832,6 +1139,25 @@ def _timeline(order):
                        for i, step in enumerate(steps))
 
 
+def _print_buttons(state, doc, packing=False):
+    """80mm print download (opens print dialog) + text invoice."""
+    c1, c2 = st.columns(2)
+    c1.download_button(
+        "🖨️ Print bill (80mm)", print_invoice_html(state, doc),
+        file_name="bill-%s.html" % doc["id"], mime="text/html",
+        key="print_" + doc["id"])
+    c2.download_button(
+        "🧾 Invoice (.txt)", receipt_text(state, doc),
+        file_name="invoice-%s.txt" % doc["id"],
+        key="invtxt_" + doc["id"])
+    if packing:
+        st.download_button(
+            "📦 Print packing slip (80mm)",
+            print_packing_html(state, doc),
+            file_name="packing-%s.html" % doc["id"], mime="text/html",
+            key="pack_" + doc["id"])
+
+
 def shop_page(state):
     s = state["settings"]
     st.markdown(
@@ -879,7 +1205,7 @@ def shop_page(state):
     if not products:
         st.info("No products here yet. Please check again soon.")
     for p in products:
-        in_stock = float(p["stock"]) > 0
+        in_stock = not is_out_of_stock(p)
         price = effective_price(p)
         on_offer = price < float(p["price"])
         with st.container(border=True):
@@ -898,7 +1224,7 @@ def shop_page(state):
                 '<span class="price">%s</span>%s / %s &nbsp; %s' % (
                     money(state, price), offer_html, p["unit"],
                     "✅ In stock" if in_stock
-                    else '<span class="out">Out of stock</span>'),
+                    else '<span class="out">❌ Out of stock</span>'),
                 unsafe_allow_html=True)
             if p.get("expiry_date"):
                 st.caption("Expiry: " + p["expiry_date"])
@@ -923,6 +1249,26 @@ def shop_page(state):
                 else:
                     wishlist.append(p["id"])
                 st.rerun()
+            if not in_stock:
+                with st.expander("🔔 Notify me when back"):
+                    with st.form("notify_" + p["id"]):
+                        profile = st.session_state.get("profile", {})
+                        nname = st.text_input(
+                            "Your name",
+                            value=profile.get("name", ""))
+                        nphone = st.text_input(
+                            "Phone / WhatsApp",
+                            value=profile.get("phone", ""))
+                        if st.form_submit_button("🔔 Notify me"):
+                            try:
+                                add_notify_request(
+                                    state, p["id"], nname, nphone)
+                                _save(state)
+                                st.success(
+                                    "Saved. We will contact you "
+                                    "when %s is back." % p["name"])
+                            except ValueError as exc:
+                                st.error(str(exc))
     calc = cart_total(state, cart)
     if calc["lines"]:
         st.success("🛒 Cart: %d item(s) · Subtotal %s"
@@ -1030,9 +1376,7 @@ def done_page(state):
                 order["status"], money(state, order["total"])),
             unsafe_allow_html=True)
         st.write(_timeline(order))
-        st.download_button(
-            "🧾 Download invoice", receipt_text(state, order),
-            file_name="invoice-%s.txt" % order["id"])
+        _print_buttons(state, order)
     if st.button("⬅ Back to shop", type="primary"):
         st.session_state.page = "shop"
         st.rerun()
@@ -1065,9 +1409,7 @@ def my_order_page(state):
                     money(state, order.get("paid", 0)),
                     order["status"]), unsafe_allow_html=True)
             st.write(_timeline(order))
-            st.download_button(
-                "🧾 Download invoice", receipt_text(state, order),
-                file_name="invoice-%s.txt" % order["id"])
+            _print_buttons(state, order)
 
 
 def admin_login_page(state):
@@ -1140,10 +1482,7 @@ def admin_orders(state):
                 % (o["customer_name"], o["id"], o["status"]))
             if link:
                 st.link_button("💬 WhatsApp customer", link)
-            st.download_button(
-                "🧾 Invoice", receipt_text(state, o),
-                file_name="invoice-%s.txt" % o["id"],
-                key="inv_" + o["id"])
+            _print_buttons(state, o, packing=True)
             c1, c2 = st.columns(2)
             status = c1.selectbox(
                 "Status", ORDER_STATUSES,
@@ -1184,6 +1523,9 @@ def admin_products(state):
             expiry = st.date_input("Expiry date (optional)",
                                    value=None)
             supplier = st.text_input("Supplier name (optional)")
+            cost_price = st.number_input(
+                "Cost price (for stock value)", min_value=0.0,
+                step=0.5)
             image_url = st.text_input("Image URL (optional)")
             if image_url.strip():
                 st.image(image_url.strip(), width=140)
@@ -1194,7 +1536,8 @@ def admin_products(state):
                         image_url, offer_price=offer,
                         featured=featured,
                         expiry_date=expiry.isoformat()
-                        if expiry else "", supplier=supplier)
+                        if expiry else "", supplier=supplier,
+                        cost_price=cost_price)
                     _save(state)
                     st.success("Product added.")
                     st.rerun()
@@ -1258,6 +1601,9 @@ def admin_products(state):
                 supplier = st.text_input(
                     "Supplier name (optional)",
                     value=p.get("supplier", ""))
+                cost_price = st.number_input(
+                    "Cost price (for stock value)", min_value=0.0,
+                    value=float(p.get("cost_price") or 0), step=0.5)
                 image_url = st.text_input(
                     "Image URL (optional)",
                     value=p.get("image_url", ""))
@@ -1272,10 +1618,22 @@ def admin_products(state):
                         image_url=image_url, hidden=hidden,
                         offer_price=offer, featured=featured,
                         expiry_date=expiry.isoformat()
-                        if expiry else "", supplier=supplier)
+                        if expiry else "", supplier=supplier,
+                        cost_price=cost_price)
                     _save(state)
                     st.success("Saved.")
                     st.rerun()
+            if p.get("manual_out"):
+                if st.button("✅ Mark in stock",
+                             key="pin_" + p["id"]):
+                    set_manual_out(state, p["id"], False)
+                    _save(state)
+                    st.rerun()
+            elif st.button("❌ Mark out of stock",
+                           key="pout_" + p["id"]):
+                set_manual_out(state, p["id"], True)
+                _save(state)
+                st.rerun()
             confirm = st.checkbox("Confirm delete " + p["name"],
                                   key="delc_" + p["id"])
             if st.button("🗑 Delete product", key="del_" + p["id"],
@@ -1283,6 +1641,227 @@ def admin_products(state):
                 delete_product(state, p["id"])
                 _save(state)
                 st.rerun()
+
+
+def admin_billing(state):
+    st.subheader("🧾 Billing — quick bill (walk-in)")
+    bill_cart = st.session_state.setdefault("bill_cart", {})
+    search = st.text_input("🔎 Search product to add",
+                           key="bill_search")
+    for p in visible_products(state, "All", search)[:20]:
+        c1, c2 = st.columns([3, 1])
+        c1.write("**%s** · %s/%s · stock %s%s" % (
+            p["name"], money(state, effective_price(p)), p["unit"],
+            _qty_text(p["stock"]),
+            " · ❌ Out of stock" if is_out_of_stock(p) else ""))
+        if c2.button("➕ Add", key="billadd_" + p["id"],
+                     disabled=is_out_of_stock(p)):
+            bill_cart[p["id"]] = bill_cart.get(p["id"], 0) + 1
+            st.rerun()
+    if bill_cart:
+        st.markdown("**Bill items**")
+        for line in cart_lines(state, bill_cart):
+            c1, c2, c3, c4 = st.columns([3, 1, 1, 1])
+            c1.write("%s — %s" % (line["name"],
+                                  money(state, line["total"])))
+            if c2.button("➖", key="billminus_" + line["product_id"]):
+                bill_cart[line["product_id"]] -= 1
+                if bill_cart[line["product_id"]] <= 0:
+                    bill_cart.pop(line["product_id"], None)
+                st.rerun()
+            c3.write("### %s" % _qty_text(line["qty"]))
+            if c4.button("➕", key="billplus_" + line["product_id"]):
+                bill_cart[line["product_id"]] += 1
+                st.rerun()
+        c1, c2, c3 = st.columns(3)
+        discount_pct = c1.number_input(
+            "Discount %", min_value=0.0, max_value=100.0, step=1.0,
+            key="bill_discount")
+        payment = c2.selectbox("Payment", PAYMENT_METHODS,
+                               key="bill_payment")
+        paid = c3.number_input("Paid amount", min_value=0.0,
+                               step=1.0, key="bill_paid")
+        calc = bill_calc(state, bill_cart, discount_pct, paid)
+        st.markdown(
+            '<div class="card">Subtotal: <b>%s</b> · Discount: '
+            '<b>-%s</b><br>Total: <b>%s</b> · Paid: <b>%s</b><br>'
+            'Change: <b>%s</b> · Due: <b>%s</b></div>' % (
+                money(state, calc["subtotal"]),
+                money(state, calc["discount"]),
+                money(state, calc["total"]),
+                money(state, calc["paid"]),
+                money(state, calc["change"]),
+                money(state, calc["due"])), unsafe_allow_html=True)
+        c1, c2 = st.columns(2)
+        cust_name = c1.text_input("Customer name (optional)",
+                                  key="bill_name")
+        cust_phone = c2.text_input("Customer phone (optional)",
+                                   key="bill_phone")
+        if st.button("✅ Save bill", type="primary",
+                     use_container_width=True):
+            try:
+                bill = create_bill(state, bill_cart, cust_name,
+                                   cust_phone, discount_pct, payment,
+                                   paid)
+                _save(state)
+                st.session_state.bill_cart = {}
+                st.session_state.last_bill = bill["id"]
+                st.success("Bill %s saved. Change %s" % (
+                    bill["id"], money(state, bill["change"])))
+                st.rerun()
+            except ValueError as exc:
+                st.error(str(exc))
+        if st.button("🗑 Clear bill"):
+            st.session_state.bill_cart = {}
+            st.rerun()
+    last = find_bill(state, st.session_state.get("last_bill", ""))
+    if last:
+        st.markdown("**Last bill: %s** · %s · Total %s" % (
+            last["id"], last["status"], money(state, last["total"])))
+        _print_buttons(state, last)
+    st.markdown("**All bills**")
+    bills = list(reversed(state.get("bills", [])))
+    if not bills:
+        st.info("No bills yet.")
+    for b in bills[:30]:
+        with st.expander("%s · %s · %s · %s · %s" % (
+                b["id"], b["status"], b["payment_method"],
+                money(state, b["total"]),
+                str(b["created_at"])[:16].replace("T", " "))):
+            for l in b["items"]:
+                st.write("• %s × %s — %s" % (
+                    l["name"], _qty_text(l["qty"]),
+                    money(state, l["total"])))
+            st.write("Paid %s · Change %s · Due %s" % (
+                money(state, b["paid"]), money(state, b["change"]),
+                money(state, b["due"])))
+            _print_buttons(state, b)
+            if b["status"] != "Void" and st.button(
+                    "Void bill " + b["id"], key="void_" + b["id"]):
+                void_bill(state, b["id"])
+                _save(state)
+                st.rerun()
+
+
+def admin_stock(state):
+    st.subheader("📦 Stock")
+    rep = stock_value_report(state)
+    c1, c2 = st.columns(2)
+    c1.metric("Stock value (cost)", money(state, rep["total_cost"]))
+    c2.metric("Stock value (sale price)",
+              money(state, rep["total_sale"]))
+    st.caption("Out of stock: %d · Low stock: %d" % (
+        rep["out_count"], rep["low_count"]))
+    out = out_of_stock_products(state)
+    if out:
+        st.error("❌ Out of stock: " + ", ".join(
+            p["name"] for p in out))
+    low = [p for p in low_stock_products(state)
+           if not is_out_of_stock(p)]
+    if low:
+        st.warning("⚠️ Low stock: " + ", ".join(
+            "%s (%s)" % (p["name"], _qty_text(p["stock"]))
+            for p in low))
+    notify = [r for r in reversed(state.get("notify_requests", []))
+              if not r.get("done")]
+    if notify:
+        st.markdown("**🔔 Notify-me requests (%d)**" % len(notify))
+        for r in notify:
+            c1, c2, c3 = st.columns([3, 1, 1])
+            c1.write("%s — %s · 📞 %s" % (
+                r["product_name"], r["name"], r["phone"]))
+            link = whatsapp_link(
+                r["phone"], "Hello %s, %s is back in stock at %s."
+                % (r["name"], r["product_name"],
+                   state["settings"].get("shop_name", "our shop")))
+            if link:
+                c2.link_button("💬 WhatsApp", link)
+            if c3.button("Done", key="ntfdone_" + r["id"]):
+                r["done"] = True
+                _save(state)
+                st.rerun()
+    names = {p["id"]: "%s (stock %s %s)" % (
+        p["name"], _qty_text(p["stock"]), p["unit"])
+        for p in state["products"]}
+    if not names:
+        st.info("No products yet.")
+        return
+    with st.expander("➕ Stock in — purchase from supplier"):
+        with st.form("stock_purchase"):
+            pid = st.selectbox("Product", list(names),
+                               format_func=lambda i: names[i])
+            c1, c2 = st.columns(2)
+            qty = c1.number_input("Quantity in", min_value=0.0,
+                                  step=1.0)
+            cost = c2.number_input("Cost price per unit",
+                                   min_value=0.0, step=0.5)
+            supplier = st.text_input("Supplier name")
+            when = st.date_input("Purchase date", value=date.today())
+            if st.form_submit_button("Add stock", type="primary"):
+                try:
+                    add_stock_purchase(
+                        state, pid, qty, supplier, cost,
+                        when=when.isoformat())
+                    _save(state)
+                    st.success("Stock added.")
+                    st.rerun()
+                except ValueError as exc:
+                    st.error(str(exc))
+    with st.expander("🛠️ Stock adjustment (damage / count / correction)"):
+        with st.form("stock_adjust"):
+            pid = st.selectbox("Product", list(names),
+                               format_func=lambda i: names[i],
+                               key="adj_pid")
+            qty_change = st.number_input(
+                "Quantity change (+ add / - remove)", step=1.0)
+            reason = st.text_input(
+                "Reason (example: damaged, counted)")
+            if st.form_submit_button("Save adjustment"):
+                try:
+                    adjust_stock(state, pid, qty_change, reason)
+                    _save(state)
+                    st.success("Stock adjusted.")
+                    st.rerun()
+                except ValueError as exc:
+                    st.error(str(exc))
+    st.markdown("**Current stock**")
+    st.table([{"Product": r["name"],
+               "Stock": "%s %s" % (_qty_text(r["stock"]), r["unit"]),
+               "Status": "❌ Out" if r["out"] else "✅ In",
+               "Cost value": money(state, r["value_cost"]),
+               "Sale value": money(state, r["value_sale"])}
+              for r in rep["rows"]])
+    for p in state["products"]:
+        c1, c2 = st.columns([3, 1])
+        c1.write("%s — stock %s %s%s" % (
+            p["name"], _qty_text(p["stock"]), p["unit"],
+            " · ❌ Out of stock" if is_out_of_stock(p) else ""))
+        if p.get("manual_out"):
+            if c2.button("✅ Mark in stock", key="in_" + p["id"]):
+                set_manual_out(state, p["id"], False)
+                _save(state)
+                st.rerun()
+        elif c2.button("❌ Mark out", key="out_" + p["id"]):
+            set_manual_out(state, p["id"], True)
+            _save(state)
+            st.rerun()
+    st.markdown("**Stock history**")
+    hist_pid = st.selectbox(
+        "History for", [""] + list(names),
+        format_func=lambda i: "All products" if not i else names[i],
+        key="hist_pid")
+    rows = stock_history(state, hist_pid)
+    if rows:
+        st.table([{"Date": str(r["created_at"])[:16]
+                   .replace("T", " "),
+                   "Product": r["product_name"], "Type": r["kind"],
+                   "Qty": "%+g" % r["qty_change"],
+                   "Stock after": _qty_text(r["stock_after"]),
+                   "Supplier/Reason": r.get("supplier")
+                   or r.get("reason", ""), "Ref": r.get("ref", "")}
+                  for r in rows[:50]])
+    else:
+        st.info("No stock history yet.")
 
 
 def admin_settings(state):
@@ -1387,6 +1966,20 @@ def admin_settings(state):
 
 def admin_reports(state):
     st.subheader("📊 Reports")
+    summ = dashboard_summary(state)
+    sval = stock_value_report(state)
+    st.markdown("**Billing & stock**")
+    st.table([
+        {"Item": "Today billing (%d bills)" % summ["today_bills"],
+         "Amount": money(state, summ["today_billing_total"])},
+        {"Item": "Stock value (cost)",
+         "Amount": money(state, sval["total_cost"])},
+        {"Item": "Stock value (sale price)",
+         "Amount": money(state, sval["total_sale"])},
+        {"Item": "Out of stock products",
+         "Amount": str(sval["out_count"])},
+        {"Item": "Low stock products",
+         "Amount": str(sval["low_count"])}])
     rep_data = sales_report(state)
     st.markdown("**Sales by day**")
     if rep_data["by_day"]:
@@ -1434,6 +2027,13 @@ def admin_page(state):
                    money(state, summ["collected"]),
                    money(state, summ["pending_amount"]),
                    summ["products"], summ["today_slot_orders"]))
+    c5, c6 = st.columns(2)
+    c5.metric("Today billing (%d bills)" % summ["today_bills"],
+              money(state, summ["today_billing_total"]))
+    c6.metric("❌ Out of stock", summ["out_of_stock"])
+    if summ["notify_pending"]:
+        st.info("🔔 %d notify-me request(s) waiting — see Stock tab."
+                % summ["notify_pending"])
     low = low_stock_products(state)
     if low:
         st.warning("⚠️ Low stock: " + ", ".join(
@@ -1445,13 +2045,17 @@ def admin_page(state):
             "%s (%s)" % (p["name"], p.get("expiry_date", ""))
             for p in near[:10]))
     tab = st.radio("Admin section",
-                   ["📋 Orders", "🧺 Products", "📊 Reports",
-                    "⚙️ Settings"],
+                   ["🧾 Billing", "📋 Orders", "🧺 Products",
+                    "📦 Stock", "📊 Reports", "⚙️ Settings"],
                    horizontal=True, label_visibility="collapsed")
-    if tab == "📋 Orders":
+    if tab == "🧾 Billing":
+        admin_billing(state)
+    elif tab == "📋 Orders":
         admin_orders(state)
     elif tab == "🧺 Products":
         admin_products(state)
+    elif tab == "📦 Stock":
+        admin_stock(state)
     elif tab == "📊 Reports":
         admin_reports(state)
     else:
