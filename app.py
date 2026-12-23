@@ -2546,26 +2546,26 @@ def _timeline(order):
                        for i, step in enumerate(steps))
 
 
-def _print_buttons(state, doc, packing=False):
+def _print_buttons(state, doc, packing=False, ctx="doc"):
     """80mm print download (opens print dialog) + text invoice."""
     c1, c2 = st.columns(2)
     c1.download_button(
         "🖨️ Print bill (80mm)", print_invoice_html(state, doc),
         file_name="bill-%s.html" % doc["id"], mime="text/html",
-        key="print_" + doc["id"])
+        key="print_%s_%s" % (ctx, doc["id"]))
     c2.download_button(
         "🧾 Invoice (.txt)", receipt_text(state, doc),
         file_name="invoice-%s.txt" % doc["id"],
-        key="invtxt_" + doc["id"])
+        key="invtxt_%s_%s" % (ctx, doc["id"]))
     if packing:
         st.download_button(
             "📦 Print packing slip (80mm)",
             print_packing_html(state, doc),
             file_name="packing-%s.html" % doc["id"], mime="text/html",
-            key="pack_" + doc["id"])
+            key="pack_%s_%s" % (ctx, doc["id"]))
 
 
-def _pay_now_block(state, order=None):
+def _pay_now_block(state, order=None, ctx="pay"):
     """Payment QR + Pay now link, only when admin set them."""
     s = state["settings"]
     qr = (s.get("payment_qr_url") or "").strip()
@@ -2579,7 +2579,9 @@ def _pay_now_block(state, order=None):
         st.image(qr, width=220)
     if link:
         st.link_button("💳 Pay now", link, type="primary",
-                       use_container_width=True)
+                       use_container_width=True,
+                       key="paynow_%s_%s" % (ctx, order["id"]
+                                              if order else "cart"))
 
 
 def _shop_branch_id(state):
@@ -2632,7 +2634,7 @@ def _folder_products(state, folder, wishlist):
             if normalize_category(p.get("category")) == folder]
 
 
-def _product_card(state, p, branch_id, cart, wishlist):
+def _product_card(state, p, branch_id, cart, wishlist, ctx="grid"):
     in_stock = not is_out_of_stock(p, branch_id)
     price = effective_price(p, state)
     on_offer = price < float(p["price"])
@@ -2664,7 +2666,7 @@ def _product_card(state, p, branch_id, cart, wishlist):
                        % _html.escape(p["name"]),
                        unsafe_allow_html=True)
         heart = "❤️" if p["id"] in wishlist else "🤍"
-        if cheart.button(heart, key="wish_" + p["id"]):
+        if cheart.button(heart, key="wish_%s_%s" % (ctx, p["id"])):
             if p["id"] in wishlist:
                 wishlist.remove(p["id"])
             else:
@@ -2686,7 +2688,7 @@ def _product_card(state, p, branch_id, cart, wishlist):
             st.caption("Expiry: " + p["expiry_date"])
         qty = cart.get(p["id"], 0)
         c1, c2, c3 = st.columns([1, 1, 2])
-        if c1.button("➖", key="minus_" + p["id"],
+        if c1.button("➖", key="minus_%s_%s" % (ctx, p["id"]),
                      disabled=qty <= 0, use_container_width=True):
             cart[p["id"]] = max(0, qty - 1)
             if cart[p["id"]] == 0:
@@ -2695,7 +2697,7 @@ def _product_card(state, p, branch_id, cart, wishlist):
         c2.markdown('<div class="qty">%s</div>' % _qty_text(qty),
                     unsafe_allow_html=True)
         if c3.button("➕ Add" if qty == 0 else "➕",
-                     key="plus_" + p["id"],
+                     key="plus_%s_%s" % (ctx, p["id"]),
                      disabled=not in_stock
                      or qty >= product_branch_stock(p, branch_id),
                      use_container_width=True, type="primary"):
@@ -2703,14 +2705,18 @@ def _product_card(state, p, branch_id, cart, wishlist):
             st.rerun()
         if not in_stock:
             with st.expander("🔔 Notify me when back"):
-                with st.form("notify_" + p["id"]):
+                with st.form("notify_%s_%s" % (ctx, p["id"])):
                     profile = st.session_state.get("profile", {})
                     nname = st.text_input(
-                        "Your name", value=profile.get("name", ""))
+                        "Your name", value=profile.get("name", ""),
+                        key="notify_name_%s_%s" % (ctx, p["id"]))
                     nphone = st.text_input(
                         "Phone / WhatsApp",
-                        value=profile.get("phone", ""))
-                    if st.form_submit_button("🔔 Notify me"):
+                        value=profile.get("phone", ""),
+                        key="notify_phone_%s_%s" % (ctx, p["id"]))
+                    if st.form_submit_button(
+                            "🔔 Notify me",
+                            key="notify_go_%s_%s" % (ctx, p["id"])):
                         try:
                             add_notify_request(
                                 state, p["id"], nname, nphone)
@@ -2722,7 +2728,8 @@ def _product_card(state, p, branch_id, cart, wishlist):
                             st.error(str(exc))
 
 
-def _product_grid(state, products, branch_id, cart, wishlist):
+def _product_grid(state, products, branch_id, cart, wishlist,
+                  ctx="grid"):
     if not products:
         st.info("No items here yet. Please check again soon.")
         return
@@ -2730,7 +2737,8 @@ def _product_grid(state, products, branch_id, cart, wishlist):
         cols = st.columns(2)
         for col, p in zip(cols, products[i:i + 2]):
             with col:
-                _product_card(state, p, branch_id, cart, wishlist)
+                _product_card(state, p, branch_id, cart, wishlist,
+                              ctx="%s_%d" % (ctx, i))
 
 
 
@@ -2885,7 +2893,7 @@ def shop_page(state):
         sort = st.selectbox("Sort", SORT_OPTIONS, key="search_sort")
         _product_grid(state,
                       visible_products(state, "All", search, sort),
-                      branch_id, cart, wishlist)
+                      branch_id, cart, wishlist, ctx="search")
     elif folder:
         icon = dict((k, i) for k, i, _ in SPECIAL_FOLDERS).get(
             folder, CATEGORY_ICONS.get(folder, "📁"))
@@ -2901,7 +2909,8 @@ def shop_page(state):
                 visible_products(state, "All", "", sort))}
             products = sorted(products,
                               key=lambda p: order.get(p["id"], 9999))
-        _product_grid(state, products, branch_id, cart, wishlist)
+        _product_grid(state, products, branch_id, cart, wishlist,
+                      ctx="folder")
     else:
         _home_sections(state, branch_id, cart, wishlist)
         st.markdown('<div class="section-title">📁 Shop by folder'
@@ -2960,7 +2969,7 @@ def cart_page(state):
     calc = cart_total(state, cart)
     if not calc["lines"]:
         st.info("Your cart is empty.")
-        if st.button("⬅ Back to shop"):
+        if st.button("⬅ Back to shop", key="k_cart_page_2972"):
             st.session_state.page = "shop"
             st.rerun()
         return
@@ -2979,17 +2988,17 @@ def cart_page(state):
             st.rerun()
         st.caption("Line total: %s" % money(state, line["total"]))
     fulfilment = st.radio("Delivery or pickup?",
-                          ["Delivery", "Pickup"], horizontal=True)
+                          ["Delivery", "Pickup"], horizontal=True, key="k_cart_page_2990")
     if not shop_is_open(state):
         st.warning("🌙 Shop closed now — choose a later time slot.")
     c1, c2 = st.columns(2)
     slot_date = c1.date_input(
         "%s date" % fulfilment, value=date.today(),
         min_value=date.today(),
-        max_value=date.today() + timedelta(days=7))
+        max_value=date.today() + timedelta(days=7), key="k_cart_page_2995")
     time_slot = c2.selectbox("%s time" % fulfilment,
-                             get_time_slots(state))
-    coupon_code = st.text_input("Coupon code (if you have one)")
+                             get_time_slots(state), key="k_cart_page_2999")
+    coupon_code = st.text_input("Coupon code (if you have one)", key="k_cart_page_3001")
     customer = _customer(state)
     points_redeem = 0
     if customer:
@@ -3054,11 +3063,11 @@ def cart_page(state):
                       money(state, min_order - calc["subtotal"])))
     payment_method = st.radio(
         "💳 How will you pay?", payment_options(state, fulfilment),
-        horizontal=True)
+        horizontal=True, key="k_cart_page_3064")
     if payment_method == "Bank transfer":
         st.info("Bank details will show after you place the order.")
     if payment_method == "Pay online (QR / link)":
-        _pay_now_block(state)
+        _pay_now_block(state, ctx="checkout")
         st.caption("You can pay now or after placing the order — "
                    "write your Order ID in the payment note.")
     st.caption("No account needed — order as guest with your phone.")
@@ -3068,17 +3077,21 @@ def cart_page(state):
                    "phone": customer["phone"],
                    "address": customer.get("address", "")}
     with st.form("checkout"):
-        name = st.text_input("Your name *",
-                             value=profile.get("name", ""))
-        phone = st.text_input("Phone / WhatsApp *",
-                              value=profile.get("phone", ""))
+        _who = customer["id"] if customer else "guest"
+        name = st.text_input(
+            "Your name *", value=profile.get("name", ""),
+            key="checkout_name_" + _who)
+        phone = st.text_input(
+            "Phone / WhatsApp *", value=profile.get("phone", ""),
+            key="checkout_phone_" + _who)
         address = st.text_area(
             "Delivery address"
             + (" *" if fulfilment == "Delivery" else ""),
-            value=profile.get("address", ""))
-        note = st.text_input("Note (optional)")
+            value=profile.get("address", ""),
+            key="checkout_addr_" + _who)
+        note = st.text_input("Note (optional)", key="k_cart_page_3088")
         if st.form_submit_button("✅ Place order", type="primary",
-                                 use_container_width=True):
+                                 use_container_width=True, key="k_cart_page_3089"):
             try:
                 order = place_order(
                     state, cart, name, phone, address, fulfilment,
@@ -3099,7 +3112,7 @@ def cart_page(state):
                 st.rerun()
             except ValueError as exc:
                 st.error(str(exc))
-    if st.button("⬅ Continue shopping"):
+    if st.button("⬅ Continue shopping", key="k_cart_page_3111"):
         st.session_state.page = "shop"
         st.rerun()
 
@@ -3133,7 +3146,7 @@ def done_page(state):
                 money(state, order.get("points_discount", 0))))
         st.caption("⭐ Points are added after delivery.")
         if payment_status(order)["pending"] > 0:
-            _pay_now_block(state, order)
+            _pay_now_block(state, order, ctx="done")
         st.write(_timeline(order))
         shop_phone = state["settings"].get("shop_phone", "")
         link = whatsapp_link(
@@ -3141,9 +3154,11 @@ def done_page(state):
         if link:
             st.link_button("💬 Send order to shop on WhatsApp",
                            link, type="primary",
-                           use_container_width=True)
-        _print_buttons(state, order)
-    if st.button("⬅ Back to shop", type="primary"):
+                           use_container_width=True,
+                           key="done_wa_" + order["id"])
+        _print_buttons(state, order, ctx="done")
+    if st.button("⬅ Back to shop", type="primary",
+                 key="done_back_shop"):
         st.session_state.page = "shop"
         st.rerun()
 
@@ -3151,10 +3166,10 @@ def done_page(state):
 def my_order_page(state):
     st.header("🔎 My order — check status")
     with st.form("lookup"):
-        oid = st.text_input("Order ID (example ORD-1001)")
-        phone = st.text_input("Your phone")
+        oid = st.text_input("Order ID (example ORD-1001)", key="k_my_order_page_3165")
+        phone = st.text_input("Your phone", key="k_my_order_page_3166")
         submitted = st.form_submit_button("Check status",
-                                         type="primary")
+                                         type="primary", key="k_my_order_page_3167")
     if submitted:
         order = lookup_order(state, oid, phone)
         if not order:
@@ -3193,9 +3208,9 @@ def my_order_page(state):
                        % points_balance(customer))
         if pay["pending"] > 0:
             st.info("💳 " + payment_instruction(state, order))
-            _pay_now_block(state, order)
+            _pay_now_block(state, order, ctx="myorder")
         if st.button("🔁 Reorder — add same items to cart",
-                     type="primary", use_container_width=True):
+                     type="primary", use_container_width=True, key="k_my_order_page_3208"):
             st.session_state.branch_id = resolve_branch_id(
                 state, order.get("branch_id", ""))
             cart, added, skipped = reorder_cart(
@@ -3209,7 +3224,7 @@ def my_order_page(state):
             if added:
                 st.session_state.page = "cart"
                 st.rerun()
-        _print_buttons(state, order)
+        _print_buttons(state, order, ctx="myorder")
 
 
 
@@ -3225,19 +3240,19 @@ def account_page(state):
         st.caption("Register to save address, see orders and "
                    "earn points. Guest order also works.")
         tab = st.radio("Account", ["Login", "Register"],
-                       horizontal=True)
+                       horizontal=True, key="k_account_page_3238")
         if tab == "Register":
             with st.form("customer_register"):
-                name = st.text_input("Your name *")
-                phone = st.text_input("Phone / WhatsApp *")
-                address = st.text_area("Delivery address")
+                name = st.text_input("Your name *", key="k_account_page_3242")
+                phone = st.text_input("Phone / WhatsApp *", key="k_account_page_3243")
+                address = st.text_area("Delivery address", key="k_account_page_3244")
                 password = st.text_input("Password *",
-                                         type="password")
+                                         type="password", key="k_account_page_3245")
                 again = st.text_input("Password again",
-                                      type="password")
+                                      type="password", key="k_account_page_3247")
                 if st.form_submit_button("✅ Register",
                                          type="primary",
-                                         use_container_width=True):
+                                         use_container_width=True, key="k_account_page_3249"):
                     if password != again:
                         st.error("Passwords do not match.")
                     else:
@@ -3259,12 +3274,12 @@ def account_page(state):
                             st.error(str(exc))
         else:
             with st.form("customer_login"):
-                phone = st.text_input("Phone / WhatsApp")
+                phone = st.text_input("Phone / WhatsApp", key="k_account_page_3273")
                 password = st.text_input("Password",
-                                         type="password")
+                                         type="password", key="k_account_page_3274")
                 if st.form_submit_button("🔐 Login",
                                          type="primary",
-                                         use_container_width=True):
+                                         use_container_width=True, key="k_account_page_3276"):
                     customer = login_customer(state, phone,
                                               password)
                     if not customer:
@@ -3292,11 +3307,14 @@ def account_page(state):
             money(state, 1)), unsafe_allow_html=True)
     with st.expander("✏️ Edit name / address"):
         with st.form("customer_profile"):
-            name = st.text_input("Name", value=customer["name"])
+            name = st.text_input(
+                "Name", value=customer["name"],
+                key="profile_name_" + customer["id"])
             address = st.text_area(
                 "Delivery address",
-                value=customer.get("address", ""))
-            if st.form_submit_button("Save profile"):
+                value=customer.get("address", ""),
+                key="profile_addr_" + customer["id"])
+            if st.form_submit_button("Save profile", key="k_account_page_3310"):
                 update_customer_profile(state, customer["id"],
                                         name, address)
                 _save(state)
@@ -3324,7 +3342,7 @@ def account_page(state):
             str(e["created_at"])[:16].replace("T", " "),
             float(e["points"]), e["reason"], e.get("ref", ""),
             float(e["balance_after"])))
-    if st.button("Logout"):
+    if st.button("Logout", key="k_account_page_3338"):
         st.session_state.pop("customer_id", None)
         st.session_state.page = "shop"
         st.rerun()
@@ -3336,10 +3354,10 @@ def admin_login_page(state):
         st.info("First time: create the admin account. "
                 "Remember this password — it is not shown again.")
         with st.form("create_admin"):
-            username = st.text_input("Admin username")
-            password = st.text_input("Admin password", type="password")
-            again = st.text_input("Password again", type="password")
-            if st.form_submit_button("Create admin", type="primary"):
+            username = st.text_input("Admin username", key="k_admin_login_page_3350")
+            password = st.text_input("Admin password", type="password", key="k_admin_login_page_3351")
+            again = st.text_input("Password again", type="password", key="k_admin_login_page_3352")
+            if st.form_submit_button("Create admin", type="primary", key="k_admin_login_page_3353"):
                 if password != again:
                     st.error("Passwords do not match.")
                 else:
@@ -3355,9 +3373,9 @@ def admin_login_page(state):
                         st.error(str(exc))
         return
     with st.form("admin_login"):
-        username = st.text_input("Username")
-        password = st.text_input("Password", type="password")
-        if st.form_submit_button("Login", type="primary"):
+        username = st.text_input("Username", key="k_admin_login_page_3369")
+        password = st.text_input("Password", type="password", key="k_admin_login_page_3370")
+        if st.form_submit_button("Login", type="primary", key="k_admin_login_page_3371"):
             user = check_login(state, username, password)
             if user:
                 record_login(state, user)
@@ -3376,13 +3394,13 @@ def admin_orders(state, branch_id="All", user=None):
         st.error("🔔 %d NEW order(s) waiting! Newest: %s" % (
             len(new_orders),
             ", ".join(o["id"] for o in new_orders[:5])))
-    show = st.selectbox("Show", ["All"] + ORDER_STATUSES)
+    show = st.selectbox("Show", ["All"] + ORDER_STATUSES, key="k_admin_orders_3390")
     c1, c2, c3 = st.columns(3)
-    use_date = c1.checkbox("Filter by date")
+    use_date = c1.checkbox("Filter by date", key="k_admin_orders_3392")
     filter_date = c2.date_input("Delivery/pickup date",
-                                value=date.today())
+                                value=date.today(), key="k_admin_orders_3393")
     slot_filter = c3.selectbox("Time slot",
-                               ["All"] + get_time_slots(state))
+                               ["All"] + get_time_slots(state), key="k_admin_orders_3395")
     orders = filter_orders(
         state, show,
         filter_date.isoformat() if use_date else "", slot_filter,
@@ -3420,8 +3438,9 @@ def admin_orders(state, branch_id="All", user=None):
                 o["phone"], "Hello %s, about your order %s (%s)."
                 % (o["customer_name"], o["id"], o["status"]))
             if link:
-                st.link_button("💬 WhatsApp customer", link)
-            _print_buttons(state, o, packing=True)
+                st.link_button("💬 WhatsApp customer", link,
+                               key="ord_wa_" + o["id"])
+            _print_buttons(state, o, packing=True, ctx="adminorder")
             c1, c2 = st.columns(2)
             status = c1.selectbox(
                 "Status", ORDER_STATUSES,
@@ -3451,30 +3470,30 @@ def admin_products(state, branch_id="All", user=None):
                 "or delete them, then add your own.")
     with st.expander("➕ Add product"):
         with st.form("add_product"):
-            name = st.text_input("Product name")
+            name = st.text_input("Product name", key="k_admin_products_3466")
             c1, c2 = st.columns(2)
-            category = c1.selectbox("Category", CATEGORIES)
-            unit = c2.selectbox("Unit", UNITS)
+            category = c1.selectbox("Category", CATEGORIES, key="k_admin_products_3468")
+            unit = c2.selectbox("Unit", UNITS, key="k_admin_products_3469")
             c3, c4 = st.columns(2)
-            price = c3.number_input("Price", min_value=0.0, step=0.5)
+            price = c3.number_input("Price", min_value=0.0, step=0.5, key="k_admin_products_3471")
             stock = c4.number_input("Stock qty", min_value=0.0,
-                                    step=1.0)
+                                    step=1.0, key="k_admin_products_3472")
             c5, c6 = st.columns(2)
             offer = c5.number_input(
-                "Offer price (0 = no offer)", min_value=0.0, step=0.5)
-            featured = c6.checkbox("⭐ Popular / featured")
+                "Offer price (0 = no offer)", min_value=0.0, step=0.5, key="k_admin_products_3475")
+            featured = c6.checkbox("⭐ Popular / featured", key="k_admin_products_3477")
             expiry = st.date_input("Expiry date (optional)",
-                                   value=None)
-            supplier = st.text_input("Supplier name (optional)")
+                                   value=None, key="k_admin_products_3478")
+            supplier = st.text_input("Supplier name (optional)", key="k_admin_products_3480")
             cost_price = st.number_input(
                 "Cost price (for stock value)", min_value=0.0,
-                step=0.5)
-            image_url = st.text_input("Image URL (optional)")
+                step=0.5, key="k_admin_products_3481")
+            image_url = st.text_input("Image URL (optional)", key="k_admin_products_3484")
             if image_url.strip():
                 st.image(image_url.strip(), width=140)
             barcode = st.text_input(
-                "Barcode (blank = auto-make new barcode)")
-            if st.form_submit_button("Add product", type="primary"):
+                "Barcode (blank = auto-make new barcode)", key="k_admin_products_3487")
+            if st.form_submit_button("Add product", type="primary", key="k_admin_products_3489"):
                 try:
                     add_product(
                         state, name, category, price, unit, stock,
@@ -3491,12 +3510,12 @@ def admin_products(state, branch_id="All", user=None):
                     st.error(str(exc))
     with st.expander("🛠️ Bulk price / stock edit"):
         with st.form("bulk_edit"):
-            bulk_cat = st.selectbox("Category", ["All"] + CATEGORIES)
+            bulk_cat = st.selectbox("Category", ["All"] + CATEGORIES, key="k_admin_products_3506")
             c1, c2 = st.columns(2)
             pct = c1.number_input(
-                "Price change % (example 10 or -5)", step=1.0)
-            stock_add = c2.number_input("Add stock qty", step=1.0)
-            if st.form_submit_button("Apply to products"):
+                "Price change % (example 10 or -5)", step=1.0, key="k_admin_products_3508")
+            stock_add = c2.number_input("Add stock qty", step=1.0, key="k_admin_products_3510")
+            if st.form_submit_button("Apply to products", key="k_admin_products_3511"):
                 changed = bulk_edit_products(
                     state, bulk_cat, pct, stock_add,
                     branch_id=write_branch)
@@ -3517,61 +3536,75 @@ def admin_products(state, branch_id="All", user=None):
                     p, None if branch_id == "All" else branch_id)),
                 " · hidden" if p.get("hidden") else "")):
             with st.form("edit_" + p["id"]):
-                name = st.text_input("Name", value=p["name"])
+                name = st.text_input("Name", value=p["name"],
+                                     key="edit_name_" + p["id"])
                 c1, c2 = st.columns(2)
                 category = c1.selectbox(
                     "Category", CATEGORIES,
                     index=CATEGORIES.index(
-                        normalize_category(p["category"])))
+                        normalize_category(p["category"])),
+                    key="edit_cat_" + p["id"])
                 unit = c2.selectbox(
                     "Unit", UNITS,
                     index=UNITS.index(p["unit"])
-                    if p["unit"] in UNITS else 1)
+                    if p["unit"] in UNITS else 1,
+                    key="edit_unit_" + p["id"])
                 c3, c4 = st.columns(2)
-                price = c3.number_input("Price", min_value=0.0,
-                                        value=float(p["price"]),
-                                        step=0.5)
+                price = c3.number_input(
+                    "Price", min_value=0.0,
+                    value=float(p["price"]), step=0.5,
+                    key="edit_price_" + p["id"])
                 stock = c4.number_input(
                     "Stock qty (%s)" % branch_name(
                         state, write_branch),
                     min_value=0.0,
                     value=float(product_branch_stock(
-                        p, write_branch)), step=1.0)
+                        p, write_branch)), step=1.0,
+                    key="edit_stock_" + p["id"])
                 c5, c6 = st.columns(2)
                 offer = c5.number_input(
                     "Offer price (0 = no offer)", min_value=0.0,
-                    value=float(p.get("offer_price") or 0), step=0.5)
+                    value=float(p.get("offer_price") or 0), step=0.5,
+                    key="edit_offer_" + p["id"])
                 featured = c6.checkbox(
                     "⭐ Popular / featured",
-                    value=bool(p.get("featured")))
+                    value=bool(p.get("featured")),
+                    key="edit_feat_" + p["id"])
                 try:
                     exp_val = date.fromisoformat(
                         p["expiry_date"][:10]) \
                         if p.get("expiry_date") else None
                 except Exception:
                     exp_val = None
-                expiry = st.date_input("Expiry date (optional)",
-                                       value=exp_val)
+                expiry = st.date_input(
+                    "Expiry date (optional)", value=exp_val,
+                    key="edit_expiry_" + p["id"])
                 supplier = st.text_input(
                     "Supplier name (optional)",
-                    value=p.get("supplier", ""))
+                    value=p.get("supplier", ""),
+                    key="edit_supplier_" + p["id"])
                 cost_price = st.number_input(
                     "Cost price (for stock value)", min_value=0.0,
-                    value=float(p.get("cost_price") or 0), step=0.5)
+                    value=float(p.get("cost_price") or 0), step=0.5,
+                    key="edit_cost_" + p["id"])
                 image_url = st.text_input(
                     "Image URL (optional)",
-                    value=p.get("image_url", ""))
+                    value=p.get("image_url", ""),
+                    key="edit_image_" + p["id"])
                 if image_url.strip():
                     st.image(image_url.strip(), width=140)
                 barcode = st.text_input(
                     "Barcode (blank = auto-make new barcode)",
-                    value=p.get("barcode", ""))
+                    value=p.get("barcode", ""),
+                    key="edit_barcode_" + p["id"])
                 st.markdown(barcode_svg(p.get("barcode", ""),
                                         width=180, height=48),
                             unsafe_allow_html=True)
-                hidden = st.checkbox("Hide from shop",
-                                     value=bool(p.get("hidden")))
-                if st.form_submit_button("Save product"):
+                hidden = st.checkbox(
+                    "Hide from shop", value=bool(p.get("hidden")),
+                    key="edit_hidden_" + p["id"])
+                if st.form_submit_button("Save product",
+                                      key="edit_save_" + p["id"]):
                   try:
                     update_product(
                         state, p["id"], name=name, category=category,
@@ -3625,7 +3658,7 @@ def admin_billing(state, branch_id="All", user=None):
             "Scan / type barcode", key="bill_scan_code",
             placeholder="Scan barcode here…")
         if st.form_submit_button("➕ Add scanned item",
-                                 type="primary"):
+                                 type="primary", key="k_admin_billing_3653"):
             try:
                 prod = scan_to_cart(state, bill_cart, scan_code,
                                     write_branch)
@@ -3718,7 +3751,7 @@ def admin_billing(state, branch_id="All", user=None):
                     state, bill_customer, calc["total"])),
                 step=1.0, key="bill_points")
         if st.button("✅ Save bill", type="primary",
-                     use_container_width=True):
+                     use_container_width=True, key="k_admin_billing_3746"):
             try:
                 bill = create_bill(state, bill_cart, cust_name,
                                    cust_phone, discount_pct, payment,
@@ -3732,14 +3765,14 @@ def admin_billing(state, branch_id="All", user=None):
                 st.rerun()
             except ValueError as exc:
                 st.error(str(exc))
-        if st.button("🗑 Clear bill"):
+        if st.button("🗑 Clear bill", key="k_admin_billing_3761"):
             st.session_state.bill_cart = {}
             st.rerun()
     last = find_bill(state, st.session_state.get("last_bill", ""))
     if last:
         st.markdown("**Last bill: %s** · %s · Total %s" % (
             last["id"], last["status"], money(state, last["total"])))
-        _print_buttons(state, last)
+        _print_buttons(state, last, ctx="lastbill")
     st.markdown("**All bills**")
     bills = [b for b in reversed(state.get("bills", []))
              if branch_id == "All" or b.get(
@@ -3758,7 +3791,7 @@ def admin_billing(state, branch_id="All", user=None):
             st.write("Paid %s · Change %s · Due %s" % (
                 money(state, b["paid"]), money(state, b["change"]),
                 money(state, b["due"])))
-            _print_buttons(state, b)
+            _print_buttons(state, b, ctx="allbills")
             if b["status"] != "Void" and st.button(
                     "Void bill " + b["id"], key="void_" + b["id"]):
                 void_bill(state, b["id"])
@@ -3775,15 +3808,15 @@ def admin_barcode_tags(state, branch_id="All", user=None):
     c1, c2, c3 = st.columns(3)
     scope = c1.selectbox("Tags for",
                          ["All products", "One category",
-                          "Choose products"])
+                          "Choose products"], key="k_admin_barcode_tags_3802")
     size_label = c2.selectbox(
         "Tag size", ["Small shelf tag (50×30mm)",
-                     "Medium tag (70×40mm)"])
+                     "Medium tag (70×40mm)"], key="k_admin_barcode_tags_3805")
     copies = c3.number_input("Copies of each tag", min_value=1,
-                             max_value=50, value=1, step=1)
+                             max_value=50, value=1, step=1, key="k_admin_barcode_tags_3808")
     products = [p for p in state["products"] if not p.get("hidden")]
     if scope == "One category":
-        cat = st.selectbox("Category", CATEGORIES)
+        cat = st.selectbox("Category", CATEGORIES, key="k_admin_barcode_tags_3812")
         products = [p for p in products
                     if normalize_category(p["category"]) == cat]
     elif scope == "Choose products":
@@ -3791,7 +3824,7 @@ def admin_barcode_tags(state, branch_id="All", user=None):
             p["name"], money(state, effective_price(p, state)),
             p.get("barcode", "")) for p in products}
         chosen = st.multiselect("Products", list(labels),
-                                format_func=lambda i: labels[i])
+                                format_func=lambda i: labels[i], key="k_admin_barcode_tags_3819")
         products = [p for p in products if p["id"] in chosen]
     st.write("**%d tag(s)** will print." % (
         len(products) * int(copies)))
@@ -3807,7 +3840,7 @@ def admin_barcode_tags(state, branch_id="All", user=None):
                 "medium" if size_label.startswith("Medium")
                 else "small", int(copies)),
             file_name="barcode-tags.html", mime="text/html",
-            type="primary", use_container_width=True)
+            type="primary", use_container_width=True, key="k_admin_barcode_tags_3829")
         st.caption("Download opens the print page — print on "
                    "sticker/label paper or normal paper and cut.")
     with st.expander("❓ How barcode works"):
@@ -3836,32 +3869,32 @@ def admin_offers(state, branch_id="All", user=None):
     with st.expander("➕ Add offer / offer days", expanded=True):
         with st.form("add_offer"):
             name = st.text_input(
-                "Offer name (example Friday Offer)")
+                "Offer name (example Friday Offer)", key="k_admin_offers_3864")
             c1, c2 = st.columns(2)
             percent = c1.number_input("Discount %", min_value=1.0,
                                       max_value=100.0, value=10.0,
-                                      step=1.0)
+                                      step=1.0, key="k_admin_offers_3867")
             scope = c2.selectbox(
                 "Offer for", ["All", "Category", "Product"],
                 format_func=lambda x: {
                     "All": "All products",
                     "Category": "One category",
-                    "Product": "One product"}[x])
-            category = st.selectbox("Category", CATEGORIES)
+                    "Product": "One product"}[x], key="k_admin_offers_3870")
+            category = st.selectbox("Category", CATEGORIES, key="k_admin_offers_3876")
             labels = {p["id"]: p["name"]
                       for p in state["products"]}
             product_id = st.selectbox(
                 "Product", list(labels) or [""],
-                format_func=lambda i: labels.get(i, ""))
+                format_func=lambda i: labels.get(i, ""), key="k_admin_offers_3879")
             day_names = st.multiselect(
                 "Offer days (empty = every day)", WEEKDAYS,
-                default=["Friday"])
+                default=["Friday"], key="k_admin_offers_3882")
             c3, c4 = st.columns(2)
             start = c3.date_input("Start date (optional)",
-                                  value=None)
-            end = c4.date_input("End date (optional)", value=None)
+                                  value=None, key="k_admin_offers_3886")
+            end = c4.date_input("End date (optional)", value=None, key="k_admin_offers_3888")
             if st.form_submit_button("✅ Add offer",
-                                     type="primary"):
+                                     type="primary", key="k_admin_offers_3889"):
                 try:
                     add_offer_campaign(
                         state, name, percent, scope, category,
@@ -3932,13 +3965,17 @@ def admin_customers(state, branch_id="All", user=None):
             st.write("📍 %s" % (c.get("address") or "No address"))
             link = whatsapp_link(c["phone"])
             if link:
-                st.link_button("💬 WhatsApp " + c["name"], link)
+                st.link_button("💬 WhatsApp " + c["name"], link,
+                               key="cust_wa_" + c["id"])
             with st.form("points_" + c["id"]):
                 change = st.number_input(
-                    "Add/remove points (+50 or -50)", step=1.0)
-                reason = st.text_input("Reason",
-                                       value="Admin adjustment")
-                if st.form_submit_button("Save points"):
+                    "Add/remove points (+50 or -50)", step=1.0,
+                    key="pts_change_" + c["id"])
+                reason = st.text_input(
+                    "Reason", value="Admin adjustment",
+                    key="pts_reason_" + c["id"])
+                if st.form_submit_button("Save points",
+                                          key="pts_save_" + c["id"]):
                     adjust_points(state, c["id"], change, reason)
                     _save(state)
                     st.success("Points saved.")
@@ -3991,7 +4028,8 @@ def admin_stock(state, branch_id="All", user=None):
                 % (r["name"], r["product_name"],
                    state["settings"].get("shop_name", "our shop")))
             if link:
-                c2.link_button("💬 WhatsApp", link)
+                c2.link_button("💬 WhatsApp", link,
+                               key="ntf_wa_" + r["id"])
             if c3.button("Done", key="ntfdone_" + r["id"]):
                 r["done"] = True
                 _save(state)
@@ -4006,15 +4044,15 @@ def admin_stock(state, branch_id="All", user=None):
     with st.expander("➕ Stock in — purchase from supplier"):
         with st.form("stock_purchase"):
             pid = st.selectbox("Product", list(names),
-                               format_func=lambda i: names[i])
+                               format_func=lambda i: names[i], key="k_admin_stock_4039")
             c1, c2 = st.columns(2)
             qty = c1.number_input("Quantity in", min_value=0.0,
-                                  step=1.0)
+                                  step=1.0, key="k_admin_stock_4042")
             cost = c2.number_input("Cost price per unit",
-                                   min_value=0.0, step=0.5)
-            supplier = st.text_input("Supplier name")
-            when = st.date_input("Purchase date", value=date.today())
-            if st.form_submit_button("Add stock", type="primary"):
+                                   min_value=0.0, step=0.5, key="k_admin_stock_4044")
+            supplier = st.text_input("Supplier name", key="k_admin_stock_4046")
+            when = st.date_input("Purchase date", value=date.today(), key="k_admin_stock_4047")
+            if st.form_submit_button("Add stock", type="primary", key="k_admin_stock_4048"):
                 try:
                     add_stock_purchase(
                         state, pid, qty, supplier, cost,
@@ -4031,10 +4069,10 @@ def admin_stock(state, branch_id="All", user=None):
                                format_func=lambda i: names[i],
                                key="adj_pid")
             qty_change = st.number_input(
-                "Quantity change (+ add / - remove)", step=1.0)
+                "Quantity change (+ add / - remove)", step=1.0, key="k_admin_stock_4064")
             reason = st.text_input(
-                "Reason (example: damaged, counted)")
-            if st.form_submit_button("Save adjustment"):
+                "Reason (example: damaged, counted)", key="k_admin_stock_4066")
+            if st.form_submit_button("Save adjustment", key="k_admin_stock_4068"):
                 try:
                     adjust_stock(state, pid, qty_change, reason,
                                  branch_id=write_branch)
@@ -4108,7 +4146,7 @@ def admin_inventory(state, branch_id="All", user=None):
                        inventory_csv(
                            state, None if branch_id == "All"
                            else branch_id),
-                       file_name="inventory.csv", mime="text/csv")
+                       file_name="inventory.csv", mime="text/csv", key="k_admin_inventory_4138")
     st.markdown("**Category-wise stock**")
     if inv["by_category"]:
         st.table([{"Category": "%s %s" % (
@@ -4122,7 +4160,7 @@ def admin_inventory(state, branch_id="All", user=None):
     else:
         st.info("No products yet.")
 
-    def _plist(title, items, extra=None):
+    def _plist(title, items, extra=None, ctx="list"):
         st.markdown("**%s (%d)**" % (title, len(items)))
         if not items:
             st.caption("None.")
@@ -4135,19 +4173,20 @@ def admin_inventory(state, branch_id="All", user=None):
                     x, None if branch_id == "All" else branch_id)),
                 x["unit"], note))
             if x.get("manual_out"):
-                if c2.button("✅ Mark in", key="inv_in_" + x["id"]):
+                if c2.button("✅ Mark in", key="inv_in_%s_%s" % (ctx, x["id"])):
                     set_manual_out(state, x["id"], False)
                     _save(state)
                     st.rerun()
-            elif c2.button("❌ Mark out", key="inv_out_" + x["id"]):
+            elif c2.button("❌ Mark out", key="inv_out_%s_%s" % (ctx, x["id"])):
                 set_manual_out(state, x["id"], True)
                 _save(state)
                 st.rerun()
 
-    _plist("⚠️ Low stock", inv["low_stock"])
-    _plist("❌ Out of stock", inv["out_of_stock"])
+    _plist("⚠️ Low stock", inv["low_stock"], ctx="low")
+    _plist("❌ Out of stock", inv["out_of_stock"], ctx="out")
     _plist("⏳ Near expiry / expired (30 days)", inv["near_expiry"],
-           extra=lambda x: "expiry " + str(x.get("expiry_date", "")))
+           extra=lambda x: "expiry " + str(x.get("expiry_date", "")),
+           ctx="expiry")
     st.markdown("**💰 Top stock value products**")
     if inv["top_value"]:
         st.table([{"Product": r["name"], "Category": r["category"],
@@ -4191,7 +4230,7 @@ def admin_inventory(state, branch_id="All", user=None):
                                        key="inv_cost")
                 supplier = st.text_input("Supplier name",
                                          key="inv_supplier")
-                if st.form_submit_button("Add stock", type="primary"):
+                if st.form_submit_button("Add stock", type="primary", key="k_admin_inventory_4226"):
                     try:
                         add_stock_purchase(
                             state, pid, qty, supplier, cost,
@@ -4208,78 +4247,78 @@ def admin_settings(state, branch_id="All", user=None):
     s = state["settings"]
     with st.form("settings"):
         shop_name = st.text_input("Shop name",
-                                  value=s.get("shop_name", ""))
+                                  value=s.get("shop_name", ""), key="k_admin_settings_4242")
         shop_phone = st.text_input("Shop phone / WhatsApp",
-                                   value=s.get("shop_phone", ""))
+                                   value=s.get("shop_phone", ""), key="k_admin_settings_4244")
         currency = st.text_input("Currency (example QAR, Rs., $)",
-                                 value=s.get("currency", "QAR"))
+                                 value=s.get("currency", "QAR"), key="k_admin_settings_4246")
         c1, c2 = st.columns(2)
         delivery = c1.number_input(
             "Delivery charge", min_value=0.0,
-            value=float(s.get("delivery_charge") or 0), step=1.0)
+            value=float(s.get("delivery_charge") or 0), step=1.0, key="k_admin_settings_4249")
         min_order = c2.number_input(
             "Minimum order (0 = none)", min_value=0.0,
-            value=float(s.get("min_order") or 0), step=1.0)
+            value=float(s.get("min_order") or 0), step=1.0, key="k_admin_settings_4252")
         c3, c4 = st.columns(2)
         free_above = c3.number_input(
             "Free delivery above (0 = off)", min_value=0.0,
-            value=float(s.get("free_delivery_above") or 0), step=1.0)
+            value=float(s.get("free_delivery_above") or 0), step=1.0, key="k_admin_settings_4256")
         low_stock = c4.number_input(
             "Low-stock warning at qty", min_value=0.0,
-            value=float(s.get("low_stock_threshold") or 5), step=1.0)
+            value=float(s.get("low_stock_threshold") or 5), step=1.0, key="k_admin_settings_4259")
         c5, c6 = st.columns(2)
         open_t = c5.time_input(
             "Shop open time",
-            value=_parse_hm(s.get("open_time"), dtime(8, 0)))
+            value=_parse_hm(s.get("open_time"), dtime(8, 0)), key="k_admin_settings_4263")
         close_t = c6.time_input(
             "Shop close time",
-            value=_parse_hm(s.get("close_time"), dtime(22, 0)))
+            value=_parse_hm(s.get("close_time"), dtime(22, 0)), key="k_admin_settings_4266")
         st.markdown("**🏦 Bank transfer (online order)**")
         st.caption("Fill bank details to show Bank transfer at "
                    "checkout. Leave empty to hide it.")
         bank_name = st.text_input(
-            "Bank name", value=s.get("bank_name", ""))
+            "Bank name", value=s.get("bank_name", ""), key="k_admin_settings_4272")
         c7, c8 = st.columns(2)
         bank_account = c7.text_input(
             "Bank account number",
-            value=s.get("bank_account", ""))
+            value=s.get("bank_account", ""), key="k_admin_settings_4275")
         bank_iban = c8.text_input(
-            "IBAN", value=s.get("bank_iban", ""))
+            "IBAN", value=s.get("bank_iban", ""), key="k_admin_settings_4278")
         st.markdown("**📱 Pay online QR / link**")
         st.caption("Paste your bank/Fawran payment QR image URL "
                    "and/or payment link. Customer sees Pay now "
                    "at checkout. Leave empty to hide.")
         payment_qr_url = st.text_input(
             "Payment QR image URL",
-            value=s.get("payment_qr_url", ""))
+            value=s.get("payment_qr_url", ""), key="k_admin_settings_4284")
         if payment_qr_url.strip():
             st.image(payment_qr_url.strip(), width=180)
         payment_link = st.text_input(
             "Payment link (https://…)",
-            value=s.get("payment_link", ""))
+            value=s.get("payment_link", ""), key="k_admin_settings_4289")
         st.markdown("**⭐ Loyalty points**")
         c9, c10 = st.columns(2)
         points_per_amount = c9.number_input(
             "Points earned per 1 spent", min_value=0.0,
-            value=float(s.get("points_per_amount") or 0), step=0.5)
+            value=float(s.get("points_per_amount") or 0), step=0.5, key="k_admin_settings_4294")
         redeem_max_percent = c10.number_input(
             "Max points discount % of order", min_value=0.0,
             max_value=100.0,
             value=float(s.get("redeem_max_percent") or 0),
-            step=1.0)
+            step=1.0, key="k_admin_settings_4297")
         c11, c12 = st.columns(2)
         redeem_points = c11.number_input(
             "Redeem: points needed", min_value=1.0,
-            value=float(s.get("redeem_points") or 100), step=10.0)
+            value=float(s.get("redeem_points") or 100), step=10.0, key="k_admin_settings_4303")
         redeem_amount = c12.number_input(
             "Redeem: amount given", min_value=0.0,
-            value=float(s.get("redeem_amount") or 5), step=1.0)
+            value=float(s.get("redeem_amount") or 5), step=1.0, key="k_admin_settings_4306")
         st.caption("Example: 100 points = QAR 5 off, max 20% "
                    "of the order.")
         slots_text = st.text_area(
             "Order time slots (one per line)",
-            value="\n".join(get_time_slots(state)))
-        if st.form_submit_button("Save settings", type="primary"):
+            value="\n".join(get_time_slots(state)), key="k_admin_settings_4311")
+        if st.form_submit_button("Save settings", type="primary", key="k_admin_settings_4314"):
             s.update(shop_name=shop_name.strip(),
                      shop_phone=shop_phone.strip(),
                      currency=currency.strip() or "QAR",
@@ -4317,34 +4356,42 @@ def admin_settings(state, branch_id="All", user=None):
                 st.caption("Customer link: ?branch=%s&embed=true"
                            % b["id"])
                 with st.form("edit_branch_" + b["id"]):
-                    bname = st.text_input("Branch name",
-                                          value=b["name"])
+                    bname = st.text_input(
+                        "Branch name", value=b["name"],
+                        key="branch_name_" + b["id"])
                     baddr = st.text_input(
-                        "Address", value=b.get("address", ""))
+                        "Address", value=b.get("address", ""),
+                        key="branch_addr_" + b["id"])
                     bphone = st.text_input(
-                        "Phone / WhatsApp", value=b.get("phone", ""))
+                        "Phone / WhatsApp", value=b.get("phone", ""),
+                        key="branch_phone_" + b["id"])
                     c1, c2 = st.columns(2)
                     bdel = c1.number_input(
                         "Delivery charge (-1 = shop setting)",
                         value=float(b["delivery_charge"])
                         if b.get("delivery_charge") is not None
-                        else -1.0, step=1.0)
+                        else -1.0, step=1.0,
+                        key="branch_del_" + b["id"])
                     bmin = c2.number_input(
                         "Minimum order (-1 = shop setting)",
                         value=float(b["min_order"])
                         if b.get("min_order") is not None else -1.0,
-                        step=1.0)
+                        step=1.0, key="branch_min_" + b["id"])
                     c3, c4 = st.columns(2)
                     bopen = c3.text_input(
                         "Open time (HH:MM, blank = shop)",
-                        value=b.get("open_time", ""))
+                        value=b.get("open_time", ""),
+                        key="branch_open_" + b["id"])
                     bclose = c4.text_input(
                         "Close time (HH:MM, blank = shop)",
-                        value=b.get("close_time", ""))
+                        value=b.get("close_time", ""),
+                        key="branch_close_" + b["id"])
                     bactive = st.checkbox(
                         "Branch open/active",
-                        value=bool(b.get("active", True)))
-                    if st.form_submit_button("Save branch"):
+                        value=bool(b.get("active", True)),
+                        key="branch_active_" + b["id"])
+                    if st.form_submit_button("Save branch",
+                                          key="branch_save_" + b["id"]):
                         update_branch(
                             state, b["id"], name=bname.strip(),
                             address=baddr.strip(),
@@ -4361,11 +4408,11 @@ def admin_settings(state, branch_id="All", user=None):
                         st.rerun()
             with st.form("add_branch"):
                 st.markdown("**➕ Add new branch**")
-                nname = st.text_input("New branch name")
-                naddr = st.text_input("New branch address")
-                nphone = st.text_input("New branch phone")
+                nname = st.text_input("New branch name", key="k_admin_settings_4404")
+                naddr = st.text_input("New branch address", key="k_admin_settings_4405")
+                nphone = st.text_input("New branch phone", key="k_admin_settings_4406")
                 if st.form_submit_button("Add branch",
-                                         type="primary"):
+                                         type="primary", key="k_admin_settings_4407"):
                     try:
                         create_branch(state, nname, naddr, nphone)
                         _save(state)
@@ -4388,17 +4435,21 @@ def admin_settings(state, branch_id="All", user=None):
                         "Branch", list(blabels),
                         index=list(blabels).index(u["branch_id"])
                         if u["branch_id"] in blabels else 0,
-                        format_func=lambda i: blabels[i])
+                        format_func=lambda i: blabels[i],
+                        key="sub_branch_" + u["id"])
                     uperms = st.multiselect(
                         "Permissions (tick sections)",
                         ADMIN_PERMISSIONS,
-                        default=u.get("permissions", []))
+                        default=u.get("permissions", []),
+                        key="sub_perms_" + u["id"])
                     uactive = st.checkbox(
-                        "Active", value=bool(u.get("active", True)))
+                        "Active", value=bool(u.get("active", True)),
+                        key="sub_active_" + u["id"])
                     unewpw = st.text_input(
                         "New password (blank = keep)",
-                        type="password")
-                    if st.form_submit_button("Save sub-admin"):
+                        type="password", key="sub_pw_" + u["id"])
+                    if st.form_submit_button("Save sub-admin",
+                                          key="sub_save_" + u["id"]):
                         try:
                             update_sub_admin(
                                 state, u["id"], ubranch, uperms,
@@ -4415,8 +4466,8 @@ def admin_settings(state, branch_id="All", user=None):
                     st.rerun()
             with st.form("add_sub"):
                 st.markdown("**➕ Add sub-admin**")
-                suname = st.text_input("Username")
-                supw = st.text_input("Password", type="password")
+                suname = st.text_input("Username", key="k_admin_settings_4462")
+                supw = st.text_input("Password", type="password", key="k_admin_settings_4463")
                 blabels = {b["id"]: b["name"]
                            for b in branch_list(state)}
                 subranch = st.selectbox(
@@ -4428,7 +4479,7 @@ def admin_settings(state, branch_id="All", user=None):
                     default=["Billing", "Orders"],
                     key="new_sub_perms")
                 if st.form_submit_button("Add sub-admin",
-                                         type="primary"):
+                                         type="primary", key="k_admin_settings_4474"):
                     try:
                         create_sub_admin(state, suname, supw,
                                          subranch, superms)
@@ -4476,18 +4527,18 @@ def admin_settings(state, branch_id="All", user=None):
                 _save(state)
                 st.rerun()
         with st.form("add_coupon"):
-            code = st.text_input("Coupon code (example SAVE10)")
+            code = st.text_input("Coupon code (example SAVE10)", key="k_admin_settings_4523")
             kind = st.selectbox("Discount type",
                                 ["percent", "fixed"],
                                 format_func=lambda k:
                                 "Percent %" if k == "percent"
-                                else "Fixed amount")
+                                else "Fixed amount", key="k_admin_settings_4524")
             c1, c2 = st.columns(2)
             value = c1.number_input("Discount value", min_value=0.0,
-                                    step=1.0)
+                                    step=1.0, key="k_admin_settings_4530")
             cmin = c2.number_input("Minimum order", min_value=0.0,
-                                   step=1.0)
-            if st.form_submit_button("Add coupon"):
+                                   step=1.0, key="k_admin_settings_4532")
+            if st.form_submit_button("Add coupon", key="k_admin_settings_4534"):
                 try:
                     add_coupon(state, code, kind, value, cmin)
                     _save(state)
@@ -4498,9 +4549,9 @@ def admin_settings(state, branch_id="All", user=None):
     if user.get("role") == "main":
      with st.expander("🔑 Change admin password"):
          with st.form("change_pw"):
-             current = st.text_input("Current password", type="password")
-             new = st.text_input("New password", type="password")
-             if st.form_submit_button("Change password"):
+             current = st.text_input("Current password", type="password", key="k_admin_settings_4545")
+             new = st.text_input("New password", type="password", key="k_admin_settings_4546")
+             if st.form_submit_button("Change password", key="k_admin_settings_4547"):
                  try:
                      change_admin_password(state, current, new)
                      _save(state)
@@ -4557,7 +4608,8 @@ def admin_reports(state, branch_id="All", user=None):
         for c in rep_data["customers"][:10]:
             link = whatsapp_link(c["phone"])
             if link:
-                st.link_button("💬 WhatsApp %s" % c["name"], link)
+                st.link_button("💬 WhatsApp %s" % c["name"], link,
+                               key="rep_wa_" + c["phone"])
 
 
 def admin_page(state):
@@ -4635,7 +4687,7 @@ def admin_page(state):
         tab = st.radio("Admin section",
                        [icons[x] for x in sections],
                        horizontal=True,
-                       label_visibility="collapsed")
+                       label_visibility="collapsed", key="k_admin_page_4680")
         section = [k for k, v in icons.items() if v == tab][0]
         if section == "Billing":
             admin_billing(state, branch_id, user)
@@ -4657,7 +4709,7 @@ def admin_page(state):
             admin_reports(state, branch_id, user)
         else:
             admin_settings(state, branch_id, user)
-    if st.button("Logout"):
+    if st.button("Logout", key="k_admin_page_4705"):
         st.session_state.admin = False
         st.session_state.pop("admin_user", None)
         st.session_state.page = "shop"
